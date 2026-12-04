@@ -17,7 +17,15 @@
   "search": {
     "placeholder": "Search number, title…",
     "advanced": "Advanced search",
-    "advancedHint": "Search each type and add filters",
+    "appliedFilters": "Applied filters",
+    "clearFilters": "Clear filters",
+    "keyword": "Keyword",
+    "imageSource": "Image source",
+    "facetSection": "Categories and libraries",
+    "filmFilesSection": "Film and files",
+    "matchMode": "Match mode",
+    "matchAll": "Match all",
+    "matchAny": "Match any",
     "facetPlaceholder": "Search…",
     "facetEmpty": "No matches",
     "library": "Library",
@@ -68,7 +76,8 @@
     "actions": "Actions",
     "created": "Created",
     "updated": "Updated",
-    "fileCount": "Files"
+    "fileCount": "Files",
+    "random": "Random"
   },
   "actions": {
     "scrape": "Re-scrape",
@@ -173,8 +182,11 @@
     },
     "playbackCopyTimestamp": "Copy timestamp",
     "playbackCopyLink": "Copy link to current time",
+    "playbackCommentTimestamp": "Post timestamp comment",
     "playbackCopied": "Copied to clipboard",
-    "playbackCopyFailed": "Copy failed"
+    "playbackCopyFailed": "Copy failed",
+    "playbackCommentPosted": "Timestamp comment posted",
+    "playbackCommentFailed": "Failed to post comment"
   },
   "browse": {
     "title": "Browse",
@@ -224,7 +236,8 @@
   "view": {
     "grid": "Grid",
     "list": "List",
-    "cloud": "Cloud"
+    "cloud": "Cloud",
+    "reshuffle": "Shuffle"
   },
   "favorite": {
     "add": "Favorite",
@@ -249,9 +262,14 @@
     "filterImage": "Photo",
     "filterHasImage": "Has photo",
     "filterNoImage": "No photo",
-    "filterApply": "Apply filters",
+    "filterBasics": "Basic filters",
+    "filterProfile": "Profile details",
     "age": "Age",
     "rangeMin": "Min",
+    "rangeInvalidDate": "Enter a valid date (YYYY-MM-DD)",
+    "rangeInvalidInteger": "Enter a valid non-negative integer",
+    "rangeInvalidAge": "Enter a valid age in years",
+    "rangeInverted": "The minimum cannot exceed the maximum",
     "rangeMax": "Max",
     "dateMinPlaceholder": "From YYYY-MM-DD",
     "dateMaxPlaceholder": "To YYYY-MM-DD",
@@ -398,7 +416,12 @@
     "mergeActorFill": "Person info fills the target's gaps",
     "mergeActorTags": "Source actor user tags move to the target",
     "mergeActorDelete": "Source actors are deleted",
-    "deleteFacetBody": "Remove \"{{name}}\" from all titles and add it to the drop list; later scrapes will drop it",
+    "deleteFacetBody": "Remove \"{{name}}\" from all titles",
+    "deleteFacetAddRule": "Also add to the drop list so later scrapes skip it",
+    "deleteFacetsBody_one": "Remove {{count}} category from all titles",
+    "deleteFacetsBody_other": "Remove {{count}} categories from all titles",
+    "batchDeleteMissing_one": "{{count}} item no longer exists",
+    "batchDeleteMissing_other": "{{count}} items no longer exist",
     "deleteUserTagBody": "Permanently delete user tag \"{{name}}\"? It will be removed from all titles",
     "rulesTitle": "Facet rules",
     "rulesHint": "Scrapes rename by alias and drop excluded names. Removing a rule does not change existing titles",
@@ -408,7 +431,12 @@
     "ruleTarget": "Target",
     "ruleBlock": "Drop",
     "ruleAlias": "Alias",
-    "ruleRemove": "Remove rule"
+    "ruleRemove": "Remove rule",
+    "ruleRemoveSelected_one": "Remove selected ({{count}} rule)",
+    "ruleRemoveSelected_other": "Remove selected ({{count}} rules)",
+    "ruleDeleteBody": "Remove rule for \"{{name}}\"? Existing titles are not changed",
+    "ruleDeleteBodyBatch_one": "Remove {{count}} rule? Existing titles are not changed",
+    "ruleDeleteBodyBatch_other": "Remove {{count}} rules? Existing titles are not changed"
   },
   "merge": {
     "title": "Compare Sources",

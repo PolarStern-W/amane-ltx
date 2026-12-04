@@ -878,14 +878,15 @@ async def test_organize_and_delete_do_not_overlap(
 async def test_organize_moves_same_dir_subtitles(
     repo: Repository, resource_store: ResourceStore, tmp_path: Path
 ) -> None:
-    """同目录多个字幕全部搬走, 保持原文件名."""
+    """同目录多个关联字幕全部搬走, 保持原文件名; 解析不出番号也不与视频同名的字幕留下."""
     lib_root = tmp_path / "lib"
     src_dir = lib_root / "incoming"
     src_dir.mkdir(parents=True)
     src = src_dir / "NSFS-039.mp4"
     src.write_bytes(b"video")
-    (src_dir / "chs.srt").write_text("sub1")
+    (src_dir / "NSFS-039.chs.srt").write_text("sub1")
     (src_dir / "NSFS-039.zh.ass").write_text("sub2")
+    (src_dir / "chs.srt").write_text("other")
     (src_dir / "readme.txt").write_text("skip")
 
     lib = await repo.create_library(name="t", path=str(lib_root), write_nfo=False)
@@ -905,15 +906,15 @@ async def test_organize_moves_same_dir_subtitles(
 
     dest_dir = lib_root / "Studio" / "NSFS-039"
     assert (dest_dir / "NSFS-039.mp4").exists()
-    assert (dest_dir / "chs.srt").read_text() == "sub1"
+    assert (dest_dir / "NSFS-039.chs.srt").read_text() == "sub1"
     assert (dest_dir / "NSFS-039.zh.ass").read_text() == "sub2"
     assert (src_dir / "readme.txt").exists()
-    assert not (src_dir / "chs.srt").exists()
+    assert (src_dir / "chs.srt").read_text() == "other"
 
 
 @pytest.mark.asyncio(loop_scope="function")
 async def test_organize_subtitles_follow_cd(repo: Repository, resource_store: ResourceStore, tmp_path: Path) -> None:
-    """多分集: 有 CD 的字幕跟对应集, 解析不出的跟第一集."""
+    """多分集: 每集只认番号相同且分集对得上的字幕."""
     lib_root = tmp_path / "lib"
     src_dir = lib_root / "incoming"
     src_dir.mkdir(parents=True)
@@ -921,9 +922,9 @@ async def test_organize_subtitles_follow_cd(repo: Repository, resource_store: Re
     src2 = src_dir / "NSFS-039-CD2.mp4"
     src1.write_bytes(b"cd1")
     src2.write_bytes(b"cd2")
-    (src_dir / "a-CD1.srt").write_text("cd1sub")
-    (src_dir / "b-CD2.ass").write_text("cd2sub")
-    (src_dir / "chs.srt").write_text("unparsed")
+    (src_dir / "NSFS-039-CD1.srt").write_text("cd1sub")
+    (src_dir / "NSFS-039-CD2.ass").write_text("cd2sub")
+    (src_dir / "NSFS-039.srt").write_text("unmarked")
 
     lib = await repo.create_library(name="t", path=str(lib_root), write_nfo=False)
     assert lib.id is not None
@@ -942,9 +943,9 @@ async def test_organize_subtitles_follow_cd(repo: Repository, resource_store: Re
     assert result.result.failed == 0
 
     dest_dir = lib_root / "Studio" / "NSFS-039"
-    assert (dest_dir / "a-CD1.srt").read_text() == "cd1sub"
-    assert (dest_dir / "chs.srt").read_text() == "unparsed"
-    assert (dest_dir / "b-CD2.ass").read_text() == "cd2sub"
+    assert (dest_dir / "NSFS-039-CD1.srt").read_text() == "cd1sub"
+    assert (dest_dir / "NSFS-039.srt").read_text() == "unmarked"
+    assert (dest_dir / "NSFS-039-CD2.ass").read_text() == "cd2sub"
 
 
 @pytest.mark.asyncio(loop_scope="function")
@@ -1310,6 +1311,46 @@ async def test_commit_organized_media_file(repo: Repository, tmp_path: Path, cas
     kept = await repo.get_media_file(media.id)
     assert kept is not None
     assert kept.path == str(src)
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_commit_organized_media_file_absorbs_concurrent_collision(repo: Repository, tmp_path: Path) -> None:
+    """同一目标被两行指向时后到的一行接管占用行, 不撞 path 的 UNIQUE.
+
+    整理范围内两行渲染到同一目标 (或其它写入路径同时改同一行) 时, 先查后写会让两个会话都看到
+    路径空闲, 后提交的那个整条任务失败.
+    """
+    lib_root = tmp_path / "lib"
+    lib_root.mkdir()
+    lib = await repo.create_library(name="t", path=str(lib_root), write_nfo=False)
+    assert lib.id is not None
+    meta = await repo.upsert_metadata(number="NSFS-039", studio="Studio")
+    assert meta.id is not None
+    placed = lib_root / "Studio" / "NSFS-039" / "NSFS-039.mp4"
+    src_a = lib_root / "incoming-a" / "NSFS-039.mp4"
+    src_b = lib_root / "incoming-b" / "NSFS-039.mp4"
+    for src in (src_a, src_b):
+        src.parent.mkdir()
+        src.write_bytes(b"video")
+
+    first = await repo.create_media_file(
+        lib.id, path=str(src_a), number="NSFS-039", status=MediaFileStatus.SCRAPED, metadata_id=meta.id
+    )
+    second = await repo.create_media_file(lib.id, path=str(src_b), number="NSFS-039")
+    assert first.id is not None and second.id is not None
+
+    results = await asyncio.gather(
+        commit_organized_media_file(repo, first, placed, lib_root),
+        commit_organized_media_file(repo, second, placed, lib_root),
+        return_exceptions=True,
+    )
+    assert [r for r in results if isinstance(r, BaseException)] == []
+
+    rows = await repo.list_media_files(library_id=lib.id, limit=None)
+    assert [row.path for row in rows] == [str(placed)]
+    survivor = rows[0]
+    assert survivor.metadata_id == meta.id
+    assert survivor.status == MediaFileStatus.SCRAPED
 
 
 @pytest.mark.asyncio(loop_scope="function")

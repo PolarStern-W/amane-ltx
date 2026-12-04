@@ -1,13 +1,10 @@
-import errno
 import re
 import shutil
-import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
-from uuid import uuid4
 
 import structlog
 
@@ -134,7 +131,7 @@ async def execute_file_operations(
     # 发现字幕: 必须在视频移动前检查同目录.
     subtitles: list[Path] = []
     if library is not None:
-        subtitles = await discover_subtitles(source_path, library.subtitle_extensions, file_info)
+        subtitles = await discover_subtitles(source_path, library.subtitle_extensions)
 
     org_result = await execute_organize(
         source=source_path,
@@ -263,7 +260,9 @@ async def commit_organized_media_file(
 ) -> None:
     """整理后的路径仍在本库内才改 path; 已离开本库且源路径不在磁盘上则删行.
 
-    目标路径已被另一行占用时删本行; 占用行缺少刮削字段则从本行补上.
+    目标路径已被另一行占用时删本行, 占用行缺少刮削字段则从本行补上. 占用判定经
+    ``update_media_file_path`` 与写入同处一个事务: 同一批里的两行落到同一目标时, 后一行
+    拿到占用行而不是 UNIQUE 失败, 整理不会整体中断.
     """
     if media.id is None:
         return
@@ -273,13 +272,13 @@ async def commit_organized_media_file(
             await repo.delete_media_file(media.id)
         return
 
-    occupant = await repo.get_media_file_by_path(str(placed))
-    if occupant is None or occupant.id == media.id:
-        updated = await repo.update_media_file(media.id, path=str(placed))
-        if updated is not None and library is not None:
-            await refresh_external_subtitle(repo, updated, library)
+    write = await repo.update_media_file_path(media.id, str(placed))
+    if write.updated is not None:
+        if library is not None:
+            await refresh_external_subtitle(repo, write.updated, library)
         return
-    if occupant.id is None:
+    occupant = write.occupant
+    if occupant is None or occupant.id is None:
         return
     occupant_updates: MediaFileUpdates = {}
     if occupant.metadata_id is None and media.metadata_id is not None:
@@ -314,7 +313,6 @@ async def _local_source(url: str, store: ResourceStore) -> Path | None:
     return await store.resolve(url)
 
 
-
 async def _acquire_first_local(urls: list[str], store: ResourceStore, client: WebClient) -> Path | None:
     for url in urls:
         path = await _resolve_local(url, store, client)
@@ -323,56 +321,23 @@ async def _acquire_first_local(urls: list[str], store: ResourceStore, client: We
     return None
 
 
-# 部分 NAS 的存储层 (网络重挂载、回环文件系统) 会在删除风暴后让 rename 短暂失败,
-# 退避重试通常就能过去; 仍失败则退化为直接覆盖写, 不再依赖 rename.
-_REPLACE_RETRY_ERRNOS = frozenset({errno.EBADMSG, errno.EBUSY, errno.EAGAIN, errno.EINTR, errno.ETXTBSY})
-_REPLACE_ATTEMPTS = 3
-_REPLACE_BACKOFF_SECONDS = 0.4
-
-
-def _replace_with_retry(tmp: Path, target: Path) -> None:
-    """把临时文件改名到目标; 存储层抖动时退避重试, 最终退化为直接覆盖写."""
-    delay = _REPLACE_BACKOFF_SECONDS
-    last: OSError | None = None
-    for attempt in range(1, _REPLACE_ATTEMPTS + 1):
-        try:
-            tmp.replace(target)
-            return
-        except OSError as exc:
-            if exc.errno not in _REPLACE_RETRY_ERRNOS:
-                raise
-            last = exc
-            logger.warning("library rename retried", target=str(target), attempt=attempt, error=str(exc))
-            time.sleep(delay)
-            delay *= 2
-    try:
-        shutil.copyfile(tmp, target)
-    except OSError as exc:
-        logger.error("library write failed", target=str(target), error=str(exc))
-        raise
-    logger.warning("library write fell back to overwrite", target=str(target), error=str(last))
-
-
 def _write_into_library(source: Path, target: Path) -> None:
     """按新文件落盘库内产物: 模式位与 ACL 由目标目录决定, 不继承源文件.
 
     源在 data 目录, 那里通常只授予容器用户访问; 带上源的元数据会把这张 ACL 搬进媒体库,
-    媒体服务器因此读不到产物. 临时文件加改名也让目标已存在时同样按新文件重写, 重跑整理
+    媒体服务器因此读不到产物. 先删掉旧产物再新建, 目标已存在时同样按新文件重写, 重跑整理
     即可修好旧产物.
+
+    不写临时文件再改名: 网盘挂载 (rclone 等) 对刚写入、尚未提交的对象不支持改名, 而写入
+    本身成功, 改名返回 EIO 会让整个整理任务中断. 目录不可写时删除与写入先后失败, 按失败
+    上报.
     """
-    tmp = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
     try:
-        shutil.copyfile(source, tmp)
+        target.unlink(missing_ok=True)
+        shutil.copyfile(source, target)
     except OSError as exc:
         logger.error("library write failed", source=str(source), target=str(target), error=str(exc))
         raise
-    try:
-        _replace_with_retry(tmp, target)
-    finally:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError as exc:
-            logger.debug("temp file cleanup skipped", path=str(tmp), error=str(exc))
 
 
 _FIXED_PRODUCT_NAMES = frozenset({"poster.jpg", "thumb.jpg", "fanart.jpg", "trailer.mp4", "movie.nfo", "tvshow.nfo"})
@@ -661,10 +626,10 @@ def _place_library_images(
         for name, p in extrafanart_targets:
             _write_into_library(p, paths.extrafanart_dir / name)
 
-    # 叠加水印 (thumb / poster).
+    # 叠加水印 (thumb / poster). 无配置时按水印默认关闭处理.
     wm = config.watermark if config is not None else WatermarkConfig()
-    if wm.enabled and file_info is not None:
-        jpeg_quality = config.scraping.jpeg_quality if config is not None else 95
+    if config is not None and wm.enabled and file_info is not None:
+        jpeg_quality = config.scraping.jpeg_quality
         if paths.thumb.exists():
             apply_cover_watermarks_from_info(
                 paths.thumb,

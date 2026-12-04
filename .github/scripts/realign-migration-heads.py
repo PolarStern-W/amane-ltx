@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """把本地迁移重新接到上游最新的 head 上, 让 alembic 只留一个 head.
 
-`ltx` 分支带一条本地数据迁移 (文件名带 -LTX 的行重算为 LTX 标记). 上游每加一个迁移,
-迁移图就多出一条 head, `alembic upgrade head` 会因为多 head 直接失败.
-同步作业在合并上游之后调用本脚本: 把本地迁移的 down_revision 改指上游 head.
+`ltx` 分支带本地数据迁移 (文件名含 `-LTX` / `_LTX` 的行重算为 LTX 标记), 上游每加一个
+迁移, 迁移图就多出一条 head, `alembic upgrade head` 会因为多 head 直接失败.
+同步作业在合并上游之后调用本脚本: 把本地分支最底层那条迁移的 down_revision 改指上游 head.
+
+本地可以有多条迁移, 因此重接的是本地分支里 down_revision 指向上游的那一条 (以
+LOCAL_MARKER 定位), 而不是本地 head 本身.
 
 用法: python3 .github/scripts/realign-migration-heads.py [仓库根]
 退出码 0 = 已是单 head; 1 = 修不了 (需要人工看).
@@ -40,6 +43,18 @@ def heads(graph: dict[str, tuple[Path, str, list[str]]]) -> list[str]:
     return sorted(revision for revision in graph if revision not in parents)
 
 
+def ancestry(graph: dict[str, tuple[Path, str, list[str]]], revision: str) -> set[str]:
+    seen: set[str] = set()
+    stack = [revision]
+    while stack:
+        current = stack.pop()
+        if current in seen or current not in graph:
+            continue
+        seen.add(current)
+        stack.extend(graph[current][2])
+    return seen
+
+
 def main() -> int:
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
     versions_dir = root / VERSIONS_DIR
@@ -55,13 +70,11 @@ def main() -> int:
         print(f"error: 找不到本地迁移 {LOCAL_MARKER}", file=sys.stderr)
         return 1
     local_revision = local[0]
-    if local_revision not in current:
-        print("error: 本地迁移不是 head, 上游改动过迁移历史", file=sys.stderr)
-        return 1
 
-    upstream = [revision for revision in current if revision != local_revision]
-    if len(upstream) != 1:
-        print(f"error: 期望一条上游 head, 实际 {upstream}", file=sys.stderr)
+    ours = [revision for revision in current if local_revision in ancestry(graph, revision)]
+    upstream = [revision for revision in current if revision not in ours]
+    if len(ours) != 1 or len(upstream) != 1:
+        print(f"error: 期望各一条 head, 本地 {ours}, 上游 {upstream}", file=sys.stderr)
         return 1
 
     target = upstream[0]

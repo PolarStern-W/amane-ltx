@@ -1,16 +1,17 @@
 """无前缀名为包内公开 API; 不经 ``amane.db.repos`` 导出面暴露."""
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import bindparam, literal, or_, update
+from sqlalchemy import and_, bindparam, distinct, literal, or_, tuple_, update
 from sqlalchemy import delete as sqla_delete
-from sqlalchemy.orm import Mapped
+from sqlalchemy.orm import Mapped, aliased
 from sqlalchemy.sql.functions import count
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from sqlmodel.sql.expression import SelectOfScalar
 
 from ...enums import ActorField, ActorGender
 from ...parsing import split_actor_aliases
@@ -20,10 +21,12 @@ from ..actor_person import locked_fields_of, merge_person_fields_into_target
 from ..facet_rules import (
     FacetFieldValues,
     RuleEntry,
+    RuleRow,
     RulesByKind,
     apply_metadata_facet_fields,
     empty_rules_by_kind,
     resolve_name,
+    rules_from_rows,
 )
 from ..models import (
     FAVORITE_FACET_ENTITIES,
@@ -56,15 +59,28 @@ from ..repo_types import (
     FacetItem,
     UserTagLinkAction,
     UserTagLinkResult,
+    UserTagScope,
     _facet_primary_order,
     _utcnow,
 )
 from .base import chunks
 
+
+def select_facet_link_ids(
+    entity_column: Mapped[int], facet_column: Mapped[int], facet_ids: Sequence[int] | None, *, match_all: bool
+) -> SelectOfScalar[int] | None:
+    """每组至多生成一条子查询, 避免表达式深度随 id 数增长."""
+    ids = unique_ids(facet_ids)
+    if not ids:
+        return None
+    matched = select(entity_column).where(facet_column.in_(ids))
+    if match_all and len(ids) > 1:
+        matched = matched.group_by(entity_column).having(count(distinct(facet_column)) == len(ids))
+    return matched
+
+
 # 关联表投影: Metadata list JSON 为真值 (actor/director/tag), 或纯挂载 (user_tag).
 # 标量投影: Metadata.studio/publisher/series 字符串为真值, 实体表按 name 对齐.
-
-
 type _NamedEntity = Actor | Director | Tag | UserTag | Studio | Publisher | Series
 
 # 关联表投影对应的三个分类; 批量治理按 kind 分组重建.
@@ -229,10 +245,27 @@ _ACTOR_USER_TAG_LINK = _UserTagLinkSpec(
 )
 
 
-async def purge_user_tag_links(session: AsyncSession, user_tag_id: int) -> None:
-    """按标签显式删除两张关联表的挂载行, 不依赖 SQLite FK pragma."""
-    await session.exec(sqla_delete(MetadataUserTag).where(col(MetadataUserTag.user_tag_id) == user_tag_id))
-    await session.exec(sqla_delete(ActorUserTag).where(col(ActorUserTag.user_tag_id) == user_tag_id))
+async def purge_user_tag_links(session: AsyncSession, user_tag_ids: Sequence[int]) -> None:
+    """按标签显式删除两张关联表的挂载行, 不依赖 SQLite FK pragma. 提交由调用方负责."""
+    ids = unique_ids(user_tag_ids)
+    if not ids:
+        return
+    await session.exec(sqla_delete(MetadataUserTag).where(col(MetadataUserTag.user_tag_id).in_(ids)))
+    await session.exec(sqla_delete(ActorUserTag).where(col(ActorUserTag.user_tag_id).in_(ids)))
+
+
+async def known_entity_ids(session: AsyncSession, spec: _UserTagLinkSpec, entity_ids: Sequence[int]) -> set[int]:
+    """这批 id 里真实存在的实体; 挂载判定与「是否值得建标签」共用同一次查询."""
+    if not entity_ids:
+        return set()
+    stmt = select(spec.entity.id).where(col(spec.entity.id).in_(list(entity_ids)))
+    return {row for row in (await session.exec(stmt)).all() if row is not None}
+
+
+async def any_entity_exists(session: AsyncSession, entity_ids: Sequence[int], scope: UserTagScope) -> bool:
+    """这批 id 里是否有真实存在的实体; 功能标签据此决定要不要建出标签行, 不把内部分派暴露给调用方."""
+    spec = _METADATA_USER_TAG_LINK if scope == "metadata" else _ACTOR_USER_TAG_LINK
+    return bool(await known_entity_ids(session, spec, entity_ids))
 
 
 async def _apply_user_tags(
@@ -257,10 +290,7 @@ async def _apply_user_tags(
     if unknown:
         raise ValueError(f"用户标签不存在: {', '.join(str(tag_id) for tag_id in unknown)}")
 
-    known_entities: set[int] = set()
-    if entity_ids:
-        entity_rows = (await session.exec(select(spec.entity.id).where(col(spec.entity.id).in_(entity_ids)))).all()
-        known_entities = {row for row in entity_rows if row is not None}
+    known_entities = await known_entity_ids(session, spec, entity_ids)
 
     linked: set[tuple[int, int]] = set()
     if known_entities and tag_ids:
@@ -319,6 +349,25 @@ async def apply_user_tags_to_actors(
     action: UserTagLinkAction,
 ) -> UserTagLinkResult:
     return await _apply_user_tags(session, _ACTOR_USER_TAG_LINK, actor_ids, user_tag_ids, action)
+
+
+async def list_user_tag_marked_ids(
+    session: AsyncSession,
+    *,
+    user_tag_id: int,
+    entity_ids: Sequence[int],
+    scope: UserTagScope,
+) -> set[int]:
+    """这批条目中挂载了该标签的 id; 供列表与详情一次查完 ``is_favorite``."""
+    ids = unique_ids(entity_ids)
+    if not ids:
+        return set()
+    spec = _METADATA_USER_TAG_LINK if scope == "metadata" else _ACTOR_USER_TAG_LINK
+    stmt = select(spec.entity_col).where(
+        col(spec.entity_col).in_(ids),
+        col(spec.link.user_tag_id) == user_tag_id,
+    )
+    return {row for row in (await session.exec(stmt)).all() if row is not None}
 
 
 async def _move_links_for_target_tag(
@@ -608,16 +657,54 @@ def _is_in_place_rename(
     )
 
 
-async def load_rules_by_kind(session: AsyncSession) -> dict[FacetKind, dict[str, RuleEntry]]:
-    """一次读入全部治理规则; 调用方在循环外读好传给规则应用函数, 不在逐行路径上重读."""
+async def load_all_rules(session: AsyncSession) -> dict[FacetKind, dict[str, RuleEntry]]:
+    """全表读取治理规则.
+
+    只有批量治理 (改名 / 合并 / 删除) 用它: 它们要按任意旧名反查入边, 候选名无法预先枚举.
+    刮削取值走 ``load_rules_for_names`` (只查候选名); 条目写入仍读全表, 那里要判解析后的展示名, 候选名无法预先枚举.
+    """
     out = empty_rules_by_kind()
-    rows = list((await session.exec(select(FacetRule))).all())
-    for row in rows:
+    stored: list[tuple[FacetKind, str, FacetRuleAction, str | None]] = []
+    for row in (await session.exec(select(FacetRule))).all():
         kind = row.kind if isinstance(row.kind, FacetKind) else FacetKind(row.kind)
-        if kind not in SCRAPE_FACET_KINDS:
-            continue
-        action = row.action if isinstance(row.action, FacetRuleAction) else FacetRuleAction(row.action)
-        out[kind][row.source_name] = RuleEntry(action=action, target_name=row.target_name)
+        stored.append((kind, row.source_name, row.action, row.target_name))
+    # 目标行的 action 从同一份结果里取, 与定向读取的外连接一致: 两条路径产出同一份 RuleEntry.
+    action_of = {(kind, name): action for kind, name, action, _ in stored}
+    rows: list[RuleRow] = [
+        (kind, name, action, target, action_of.get((kind, target)) if target else None)
+        for kind, name, action, target in stored
+    ]
+    for kind, rules in rules_from_rows(rows).items():
+        out[kind].update(rules)
+    return out
+
+
+async def load_rules_for_names(session: AsyncSession, names: Mapping[FacetKind, Collection[str]]) -> RulesByKind:
+    """按候选名定向读取治理数据; 单跳在同一次查询内判完.
+
+    每次探测走 ``(kind, source_name)`` 唯一索引, 因此代价随候选名个数线性增长、随规则表规模对数增长, 不做全表扫.
+    外连接把 alias 目标的 action 一并取回, 目标被 block 的别名在结果里直接收敛为 block.
+    候选名总数超过一条语句的绑定上限时才分批.
+    """
+    out = empty_rules_by_kind()
+    pairs = [(kind, name) for kind, found in names.items() for name in sorted(set(found))]
+    target = aliased(FacetRule)
+    for batch in chunks(pairs):
+        # 命中行连同 alias 目标行的 action 一起取回; 目标行不存在时该列为 None.
+        stmt = (
+            select(FacetRule, col(target.action).label("target_action"))
+            .outerjoin(
+                target,
+                and_(col(target.kind) == col(FacetRule.kind), col(target.source_name) == col(FacetRule.target_name)),
+            )
+            .where(tuple_(col(FacetRule.kind), col(FacetRule.source_name)).in_([(k, n) for k, n in batch]))
+        )
+        rows: list[RuleRow] = [
+            (rule.kind, rule.source_name, rule.action, rule.target_name, target_action)
+            for rule, target_action in (await session.exec(stmt)).all()
+        ]
+        for row_kind, rules in rules_from_rows(rows).items():
+            out[row_kind].update(rules)
     return out
 
 
@@ -720,7 +807,10 @@ async def _upsert_alias(session: AsyncSession, kind: FacetKind, source: str, tar
 
 
 async def _upsert_block(session: AsyncSession, kind: FacetKind, name: str) -> set[str]:
-    """写 block 并将指向 name 的 alias 压成 block; 返回全部变为 block 的名字."""
+    """写 block 并将指向 name 的 alias 压成 block; 返回全部变为 block 的名字.
+
+    入边别名随之失效, 调用方必须把这些名字一并从真值剔除, 否则规则与真值不一致.
+    """
     if kind not in SCRAPE_FACET_KINDS:
         raise ValueError(f"facet kind {kind} 不支持剔除规则")
     blocked: set[str] = {name}
@@ -793,27 +883,29 @@ async def _strip_names_from_scalar_metadata(session: AsyncSession, kind: FacetKi
     await session.flush()
 
 
-async def _actor_delete_block_names(session: AsyncSession, actor: Actor) -> set[str]:
-    """删除演员时拉黑的名字: 展示名 + 未被其它演员引用的别名行.
+async def _actor_delete_block_names(session: AsyncSession, actor: Actor, batch_ids: set[int]) -> set[str]:
+    """删除演员时写入剔除规则的名字: 展示名 + 未被其它演员引用的别名行.
 
-    共享别名 (其它演员的别名行/展示名也在用) 不拉黑, 避免误伤仍有效的身份;
-    实体删除后其独有名行随级联消失, 不拉黑则重刮会把名字复活为新实体.
+    共享别名 (其它演员的别名行 / 展示名也在用) 不剔除, 避免误伤仍有效的身份;
+    实体删除后其独有名行随级联消失, 不剔除则重刮会把名字复活为新实体.
+
+    ``batch_ids`` 是同批一起删除的演员: 它们此刻仍在库中, 但随后全部消失, 因此共享别名的
+    判定必须把它们排除在「其它演员」之外, 否则同批演员共用的别名无人写入剔除规则.
     """
     assert actor.id is not None
     blocked: set[str] = {actor.name}
     alias_names = set((await session.exec(select(ActorAlias.name).where(col(ActorAlias.actor_id) == actor.id))).all())
     if not alias_names:
         return blocked
+    survivors = col(Actor.id).not_in(batch_ids)
     other_display = set(
-        (
-            await session.exec(select(Actor.name).where(col(Actor.name).in_(alias_names), col(Actor.id) != actor.id))
-        ).all()
+        (await session.exec(select(Actor.name).where(col(Actor.name).in_(alias_names), survivors))).all()
     )
     other_rows = set(
         (
             await session.exec(
                 select(ActorAlias.name).where(
-                    col(ActorAlias.name).in_(alias_names), col(ActorAlias.actor_id) != actor.id
+                    col(ActorAlias.name).in_(alias_names), col(ActorAlias.actor_id).not_in(batch_ids)
                 )
             )
         ).all()
@@ -823,38 +915,68 @@ async def _actor_delete_block_names(session: AsyncSession, actor: Actor) -> set[
     return blocked
 
 
-async def delete_link_facet(session: AsyncSession, spec: _LinkFacetSpec, facet_id: int) -> bool:
-    """写剔除规则, 从真值移除名字后删除实体; 提交由调用方负责."""
-    entity = await session.get(spec.entity, facet_id)
-    if entity is None:
-        return False
+async def delete_link_facets(
+    session: AsyncSession, spec: _LinkFacetSpec, facet_ids: Sequence[int], *, add_rule: bool = False
+) -> tuple[list[int], set[int]]:
+    """批量删除链接型分类; 返回 (实际删除的 id, 请求中不存在的 id 集合).
+
+    一次 ``IN`` 取回实体, 真值剔除按名字合并为一次重写: 逐条删除会把同一部影片反复读入写回.
+    提交由调用方负责.
+    """
+    wanted = unique_ids(facet_ids)
+    if not wanted:
+        return [], set()
+    entities = list((await session.exec(select(spec.entity).where(col(spec.entity.id).in_(wanted)))).all())
+    removed = [int(entity.id) for entity in entities if entity.id is not None]
+    missing = set(wanted) - set(removed)
+    if not removed:
+        return [], missing
+
     if spec.kind in SCRAPE_FACET_KINDS:
-        if spec.kind == FacetKind.ACTOR:
-            assert isinstance(entity, Actor)
-            blocked = await _actor_delete_block_names(session, entity)
-            for name in blocked:
-                await _upsert_block(session, spec.kind, name)
-        else:
-            blocked = await _upsert_block(session, spec.kind, entity.name)
+        blocked: set[str] = set()
+        for entity in entities:
+            if spec.kind == FacetKind.ACTOR:
+                assert isinstance(entity, Actor)
+                blocked |= await _actor_delete_block_names(session, entity, set(removed))
+            else:
+                blocked.add(entity.name)
+        if add_rule:
+            # 返回值含被压成 block 的入边别名, 一并剔除 (见 _upsert_block).
+            for name in list(blocked):
+                blocked |= await _upsert_block(session, spec.kind, name)
         await _strip_names_from_link_metadata(session, spec, blocked)
-    await session.exec(sqla_delete(spec.link).where(col(spec.link_fk) == facet_id))
+    await session.exec(sqla_delete(spec.link).where(col(spec.link_fk).in_(removed)))
     if spec.kind == FacetKind.ACTOR:
         # 显式删除别名行与用户标签挂载, 不依赖 FK pragma.
-        await session.exec(sqla_delete(ActorAlias).where(col(ActorAlias.actor_id) == facet_id))
-        await session.exec(sqla_delete(ActorUserTag).where(col(ActorUserTag.actor_id) == facet_id))
-    await session.delete(entity)
-    return True
+        await session.exec(sqla_delete(ActorAlias).where(col(ActorAlias.actor_id).in_(removed)))
+        await session.exec(sqla_delete(ActorUserTag).where(col(ActorUserTag.actor_id).in_(removed)))
+    for entity in entities:
+        await session.delete(entity)
+    return removed, missing
 
 
-async def delete_scalar_facet(session: AsyncSession, spec: _ScalarFacetSpec, facet_id: int) -> bool:
-    """写剔除规则并清空真值里的该标量; 提交由调用方负责."""
-    entity = await session.get(spec.entity, facet_id)
-    if entity is None:
-        return False
-    blocked = await _upsert_block(session, spec.kind, entity.name)
-    await _strip_names_from_scalar_metadata(session, spec.kind, blocked)
-    await session.delete(entity)
-    return True
+async def delete_scalar_facets(
+    session: AsyncSession, spec: _ScalarFacetSpec, facet_ids: Sequence[int], *, add_rule: bool = False
+) -> tuple[list[int], set[int]]:
+    """批量删除标量型分类; 一次 ``IN`` 取回实体, 真值按标量列整体清空. 提交由调用方负责."""
+    wanted = unique_ids(facet_ids)
+    if not wanted:
+        return [], set()
+    entities = list((await session.exec(select(spec.entity).where(col(spec.entity.id).in_(wanted)))).all())
+    removed = [int(entity.id) for entity in entities if entity.id is not None]
+    missing = set(wanted) - set(removed)
+    if not removed:
+        return [], missing
+
+    # 剥离集合含 _upsert_block 返回的入边别名, 不只实体名.
+    stripped = {entity.name for entity in entities}
+    if add_rule:
+        for name in list(stripped):
+            stripped |= await _upsert_block(session, spec.kind, name)
+    await _strip_names_from_scalar_metadata(session, spec.kind, stripped)
+    for entity in entities:
+        await session.delete(entity)
+    return removed, missing
 
 
 def normalize_names(names: list[str] | None) -> list[str]:
@@ -1028,13 +1150,16 @@ async def clean_actor_names(
     须在 ``apply_facet_rules_to_metadata`` 之前运行. block 在解析前查原始名、解析后查展示名.
     名单不变时不改 ``Metadata.actors``. ``Actor.gender`` 为 ``unknown`` 且入参给出
     ``female`` / ``male`` 时填空; 不覆盖已有性别, 不写入 ``field_sources``; 性别已锁则跳过.
-    别名并入同样跳过别名已锁的演员. ``rules_by_kind`` 省略时现读规则表 (调用方已读好则复用).
+    别名并入同样跳过别名已锁的演员.
+
+    ``rules_by_kind`` 是调用方按本行候选名定向读取的规则, 覆盖原始名、``name(alias)`` 拆出的展示名
+    省略时现读规则表.
     """
     raw_names = normalize_names(meta.actors)
     if not raw_names:
         return
     genders = actor_genders or {}
-    rules = rules_by_kind if rules_by_kind is not None else await load_rules_by_kind(session)
+    rules = rules_by_kind if rules_by_kind is not None else await load_all_rules(session)
     actor_rules = rules.get(FacetKind.ACTOR, {})
     seen: set[str] = set()
     canonical: list[str] = []
@@ -1229,7 +1354,7 @@ async def rename_link_facet(
         session.add(entity)
         await session.flush()
         if spec.get_names is not None:
-            rules_by_kind = await load_rules_by_kind(session)
+            rules_by_kind = await load_all_rules(session)
             loaded = await _load_linked_facet_values(session, spec, [facet_id])
             await _rewrite_renamed_metadata(session, spec, loaded, old_name, new_name, rules_by_kind)
     return await get_facet(session, spec.kind, facet_id)
@@ -1297,7 +1422,7 @@ async def merge_link_facets(
     elif spec.kind in SCRAPE_FACET_KINDS:
         for source_name in sorted(source_names):
             await _upsert_alias(session, spec.kind, source_name, target.name)
-    rules_by_kind = await load_rules_by_kind(session)
+    rules_by_kind = await load_all_rules(session)
     loaded = await _load_linked_facet_values(session, spec, sorted(source_id_set))
     rewrites: list[tuple[int, FacetFieldValues, FacetFieldValues]] = []
     final_names: list[tuple[int, list[str]]] = []

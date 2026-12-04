@@ -6,6 +6,7 @@
     "add": "添加",
     "remove": "移除",
     "edit": "编辑",
+    "copyConfig": "复制配置",
     "reset": "重置",
     "discard": "放弃更改",
     "retry": "重试",
@@ -26,6 +27,7 @@
     "moveUp": "上移",
     "moveDown": "下移"
   },
+  "copyName": "{{name}}（副本）",
   "status": {
     "loading": "加载中...",
     "error": "加载失败",
@@ -126,7 +128,8 @@
     "userTagBatchUpdated": "已更新 {{count}} 条影片",
     "userTagDetached": "已移除用户标签",
     "userTagDeleted": "用户标签已删除",
-    "facetDeleted": "分类已删除并加入剔除名单",
+    "facetDeleted": "分类已删除",
+    "facetDeletedDropped": "分类已删除并加入剔除名单",
     "facetRuleDeleted": "规则已移除",
     "commentCreated": "评论已发表",
     "commentUpdated": "评论已保存",

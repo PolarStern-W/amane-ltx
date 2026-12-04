@@ -3,6 +3,7 @@
 import json
 import re
 from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
 from enum import StrEnum
 
 from parsel import Selector
@@ -10,6 +11,7 @@ from pydantic import ValidationError
 
 from ...enums import ActorGender, SiteName
 from ...net.errors import FailureReason, SourceError, parse_detail
+from ...utils.dates import normalize_calendar_date
 from ..base import Crawler, CrawlerProfile
 from ..http import RequestError
 from ..models import FetchOptions, MediaMetadata, SearchQuery, film_actors
@@ -24,6 +26,9 @@ from .dmm_api import (
     fanza_tv_payload,
 )
 from .dmm_cdn import image_candidates, poster_candidates
+
+#: 各分类页面与接口给出的评分都是五分制.
+_SCORE_MAX = 5.0
 
 
 class Category(StrEnum):
@@ -65,6 +70,17 @@ def _parse_category(url: str) -> Category:
     if "/rental/" in url:
         return Category.RENTAL
     return Category.OTHER
+
+
+def _dmm_release_date(value: str) -> str | None:
+    """DMM 配信字段的 UTC 时间戳按日本标准时间 (UTC+09:00) 取日."""
+    try:
+        timestamp = datetime.fromisoformat(value.strip())
+        if timestamp.utcoffset() == timedelta(0):
+            return timestamp.astimezone(timezone(timedelta(hours=9))).date().isoformat()
+    except ValueError, OverflowError:
+        pass
+    return normalize_calendar_date(value)
 
 
 # 样品图块三代布局的地址位置: 通販的旧块在 a/@href, 新块与月額在 img/@src, レンタル在 img/@src.
@@ -275,7 +291,7 @@ class DmmCrawler(Crawler):
             actors=film_actors(a.name for a in data.actresses if a.name),
             studio=data.maker.name if data.maker else None,
             publisher=data.label.name if data.label else None,
-            release=data.deliveryStartDate or None,
+            release=_dmm_release_date(data.deliveryStartDate),
             runtime=runtime,
             tags=[g.name for g in data.genres if g.name],
             series=data.series.name if data.series else None,
@@ -284,6 +300,7 @@ class DmmCrawler(Crawler):
             poster_urls=poster_urls,
             trailer_urls=trailer_urls,
             score=resp.data.reviewSummary.average if resp.data.reviewSummary else None,
+            score_max=_SCORE_MAX,
             directors=[d.name for d in data.directors if d.name],
             extrafanart=extrafanart,
             source_url=url,
@@ -437,6 +454,7 @@ class DmmCrawler(Crawler):
             thumb_urls=thumb_urls,
             poster_urls=poster_urls,
             score=score,
+            score_max=_SCORE_MAX,
             directors=directors,
             extrafanart=extrafanart,
             source_url=url,
@@ -492,6 +510,7 @@ class DmmCrawler(Crawler):
             thumb_urls=thumb_urls,
             poster_urls=poster_urls,
             score=score,
+            score_max=_SCORE_MAX,
             directors=directors,
             extrafanart=extrafanart,
             source_url=url,
@@ -534,7 +553,7 @@ class DmmCrawler(Crawler):
             actors=film_actors(a.name for a in data.actresses if a.name),
             studio=data.maker.name if data.maker else None,
             publisher=data.label.name if data.label else None,
-            release=data.startDeliveryAt or None,
+            release=_dmm_release_date(data.startDeliveryAt),
             runtime=runtime,
             tags=[g.name for g in data.genres if g.name],
             series=data.series.name if data.series else None,
@@ -543,6 +562,7 @@ class DmmCrawler(Crawler):
             thumb_urls=[data.packageLargeImage] if data.packageLargeImage else [],
             trailer_urls=[trailer_url] if trailer_url else [],
             score=data.reviewSummary.averagePoint if data.reviewSummary else None,
+            score_max=_SCORE_MAX,
             directors=[d.name for d in data.directors if d.name],
             extrafanart=extrafanart,
             source_url=url,
@@ -579,13 +599,14 @@ class DmmCrawler(Crawler):
             actors=film_actors((c.actorName for c in data.casts if c.actorName), gender=ActorGender.UNKNOWN),
             studio=studio,
             publisher=studio,
-            release=data.startPublicAt or None,
+            release=_dmm_release_date(data.startPublicAt),
             runtime=None,
             tags=[g.name for g in data.genres if g.name],
             plot=data.description or None,
             poster_urls=[data.keyVisualImage] if data.keyVisualImage else [],
             thumb_urls=[data.packageImage] if data.packageImage else [],
             score=data.reviewSummary.averagePoint if data.reviewSummary else None,
+            score_max=_SCORE_MAX,
             directors=directors,
             source_url=url,
             external_id=url,

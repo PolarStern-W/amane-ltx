@@ -143,6 +143,11 @@ def _split_leading_digits(number: str) -> tuple[str, str]:
     return (match.group(), folded[match.end() :]) if match else ("", folded)
 
 
+def without_leading_digits(number: str) -> str:
+    """折叠后去掉开头的数字段; 没有数字段时即整串折叠. 供按尾号聚合站内写法不同的同一番号."""
+    return _split_leading_digits(number)[1]
+
+
 def _number_structure(number: str) -> tuple[str, ...]:
     """番号的结构: 按短横线切段并折叠各段, 首段再剥掉开头的数字段.
 
@@ -263,7 +268,10 @@ def select_number_index(found: Sequence[str], query: str) -> int | None:
 
 
 def normalize_name(value: str) -> str:
-    """名字取值归一: NFKC 折叠 + 去首尾空白, 保留大小写. 供落库与展示取值."""
+    """名字取值归一: NFKC 折叠 + 去首尾空白, 保留大小写. 供比对与展示取值.
+
+    落库取值另由 ``parsing/actor_name.py::normalize_actor_name`` 收掉空白与站点注记.
+    """
     return unicodedata.normalize("NFKC", value).strip()
 
 

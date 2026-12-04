@@ -23,6 +23,7 @@ import type {
   MediaFileStatus,
   MediaSortField,
   MetadataField,
+  MetadataMatchGroup,
   MetadataSortField,
   Mosaic,
   RescrapeTarget,
@@ -152,6 +153,13 @@ export const FACET_KINDS = exhaustiveTuple<FacetKind>()(
   "user_tag",
 );
 
+export const METADATA_MATCH_KINDS = exhaustiveTuple<MetadataMatchGroup>()(
+  "actor",
+  "director",
+  "tag",
+  "user_tag",
+);
+
 export const FEED_ITEM_STATES = exhaustiveTuple<FeedItemState>()("active", "ignored", "all");
 
 export const FEED_ITEM_READ_STATES = exhaustiveTuple<FeedItemReadState>()("unread", "read", "all");
@@ -219,6 +227,7 @@ export const METADATA_SORT_FIELDS = exhaustiveTuple<MetadataSortField>()(
   "updated_at",
   "file_count",
   "score",
+  "random",
 );
 
 export const FACET_SORT_FIELDS = exhaustiveTuple<FacetSortField>()("name", "count");

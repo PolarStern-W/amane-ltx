@@ -1,7 +1,6 @@
 import {
   ActionIcon,
   Alert,
-  Badge,
   Button,
   Group,
   SegmentedControl,
@@ -13,17 +12,15 @@ import {
   IconArrowLeft,
   IconArrowRight,
   IconFilter,
+  IconRefresh,
   IconSearch,
   IconSparkles,
-  IconTable,
-  IconX,
 } from "@tabler/icons-react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { createFileRoute, stripSearchParams } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  getFacetOptions,
   listLibrariesOptions,
   listMetadataInfiniteOptions,
   listMetadataOptions,
@@ -33,16 +30,22 @@ import type {
   EmbeddingKind,
   FacetKind,
   ListMetadataData,
+  MetadataMatchGroup,
   MetadataSortField,
   SemanticHitInfo,
 } from "@/client/types.gen";
 import { BrowsePageShell } from "@/components/common/browse-page-shell";
+import {
+  BrowseFilterChip,
+  BrowseFilterGroup,
+  BrowseFilterSummary,
+} from "@/components/common/browse-filter-summary";
 import { HintedActionIcon } from "@/components/common/hinted-action-icon";
 import { InfiniteScrollSentinel } from "@/components/common/infinite-scroll-sentinel";
 import { ListDefaultActions } from "@/components/common/list-default-actions";
 import { PageSizeSelect } from "@/components/common/page-size-select";
 import { SortMenu } from "@/components/common/sort-menu";
-import { FacetBadge } from "@/components/media/facet-badge";
+import { BrowseAppliedFacetGroup } from "@/components/media/browse-applied-facet-group";
 import {
   FacetFilterControls,
   type FilePhaseFilters,
@@ -50,11 +53,20 @@ import {
 } from "@/components/media/facet-filter-controls";
 import { MetaTable } from "@/components/media/meta-table";
 import { PosterGrid } from "@/components/media/poster-grid";
-import { activeFacetFilters, addFacetId, type FacetFilters, removeFacetId } from "@/lib/facets";
 import { useNarrowViewport } from "@/hooks/use-narrow-viewport";
-import { EMBEDDING_KINDS } from "@/lib/exhaustive-maps";
+import { useResettingState } from "@/hooks/use-resetting-state";
+import { EMBEDDING_KINDS, FACET_KINDS } from "@/lib/exhaustive-maps";
+import { FACET_FILTER_PARAM, type FacetFilters, facetIdsOf, removeFacetId } from "@/lib/facets";
 import { BROWSE_GC_TIME, GRID_PREFETCH_MARGIN, nextOffsetPageParam } from "@/lib/infinite-list";
-import { metaSearchSchema, METADATA_SORT_OPTIONS } from "@/lib/media/browse";
+import {
+  clearMetadataBrowseFilters,
+  isMetadataMatchKind,
+  metaSearchSchema,
+  METADATA_SORT_OPTIONS,
+  newRandomSeed,
+  normalizeMetadataMatchAny,
+  UNORDERED_SORT_FIELDS,
+} from "@/lib/media/browse";
 import { metaListDefaults } from "@/lib/nav-defaults";
 import { useUIStore } from "@/stores/ui";
 import classes from "./meta.module.css";
@@ -69,7 +81,7 @@ function toEmbeddingKind(value: string): EmbeddingKind | undefined {
 }
 
 export const Route = createFileRoute("/meta/")({
-  validateSearch: metaSearchSchema,
+  validateSearch: metaSearchSchema.transform(normalizeMetadataMatchAny),
   search: { middlewares: [stripSearchParams({ view: "grid", page: 1 })] },
   component: MetaIndexPage,
 });
@@ -84,77 +96,6 @@ function triToSearch(value: HasFilesFilter): "true" | "false" | undefined {
   if (value === true) return "true";
   if (value === false) return "false";
   return undefined;
-}
-
-function ActiveFacetChip({
-  kind,
-  id,
-  onClear,
-}: {
-  kind: FacetKind;
-  id: number;
-  onClear: () => void;
-}) {
-  const { data } = useQuery(getFacetOptions({ path: { kind, facet_id: id } }));
-  const { t } = useTranslation("metadata");
-  return (
-    <Group gap={4} wrap="nowrap">
-      <FacetBadge
-        kind={kind}
-        id={id}
-        name={`${t(`browse.kinds.${kind}`)}: ${data?.name ?? `#${id}`}`}
-        variant="outline"
-      />
-      <ActionIcon size="sm" variant="subtle" color="gray" onClick={onClear} aria-label="clear">
-        <IconX size={14} />
-      </ActionIcon>
-    </Group>
-  );
-}
-
-function ActiveHasFilesChip({ hasFiles, onClear }: { hasFiles: boolean; onClear: () => void }) {
-  const { t } = useTranslation("metadata");
-  return (
-    <ActiveTriChip
-      label={`${t("search.hasFiles")}: ${hasFiles ? t("search.hasFilesYes") : t("search.hasFilesNo")}`}
-      onClear={onClear}
-    />
-  );
-}
-
-function ActiveLibrariesChip({
-  ids,
-  nameById,
-  onClear,
-}: {
-  ids: number[];
-  nameById: Map<number, string>;
-  onClear: () => void;
-}) {
-  const { t } = useTranslation("metadata");
-  const names = ids.map((id) => nameById.get(id) ?? `#${id}`).join(", ");
-  return <ActiveTriChip label={`${t("search.library")}: ${names}`} onClear={onClear} />;
-}
-
-function ActiveVrChip({ vr, onClear }: { vr: boolean; onClear: () => void }) {
-  const { t } = useTranslation("metadata");
-  return (
-    <ActiveTriChip
-      label={`${t("search.vr")}: ${vr ? t("search.yes") : t("search.no")}`}
-      onClear={onClear}
-    />
-  );
-}
-
-function ActiveTriChip({ label, onClear }: { label: string; onClear: () => void }) {
-  return (
-    <Group gap={4} wrap="nowrap">
-      <Badge variant="outline">{label}</Badge>
-      <ActionIcon size="sm" variant="subtle" color="gray" onClick={onClear} aria-label="clear">
-        <IconX size={14} />
-      </ActionIcon>
-    </Group>
-  );
 }
 
 function MetaIndexPage() {
@@ -186,11 +127,24 @@ function MetaIndexPage() {
     filePhase.mosaic != null ||
     filePhase.definition != null ||
     filePhase.content_type != null;
-  const [searchInput, setSearchInput] = useState(search.q ?? "");
-  const [advancedOpen, setAdvancedOpen] = useState(
-    hasFiles !== null || vr !== null || phaseActive || libraryIds.length > 0,
+  // 选中随机而地址上没有种子时补一个: 只替换地址, 不产生历史记录, 后退不会卡在两次补种之间.
+  useEffect(() => {
+    if (search.sort_by !== "random" || search.seed != null) return;
+    void navigate({ search: (prev) => ({ ...prev, seed: newRandomSeed() }), replace: true });
+  }, [search.sort_by, search.seed, navigate]);
+
+  const [searchInput, setSearchInput] = useResettingState(() => search.q ?? "", search.q);
+  const [initialAdvancedOpen] = useState(
+    hasFiles !== null ||
+      vr !== null ||
+      phaseActive ||
+      libraryIds.length > 0 ||
+      search.match_any != null,
   );
+  const advancedOpen = useUIStore((s) => s.browseFilterOpen.meta) ?? initialAdvancedOpen;
+  const setBrowseFilterOpen = useUIStore((s) => s.setBrowseFilterOpen);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(debounceRef.current), []);
 
   const filters: FacetFilters = {
     actor_id: search.actor_id,
@@ -212,6 +166,7 @@ function MetaIndexPage() {
     definition: filePhase.definition ?? undefined,
     content_type: filePhase.content_type ?? undefined,
     ...filters,
+    match_any: search.match_any,
     ...(search.saved_query_id != null ? { saved_query_id: search.saved_query_id } : {}),
   };
 
@@ -220,13 +175,19 @@ function MetaIndexPage() {
       ? { semantic_query: semanticQuery, semantic_kind: search.kind ?? "all" }
       : {};
 
+  // 随机排序必须有种子: 缺省时现场抽一个并写回地址, 否则翻页会换顺序.
+  const randomSeed = search.sort_by === "random" ? (search.seed ?? null) : null;
   const listQueryParams = {
     search: semanticActive ? undefined : search.q || undefined,
     sort_by: semanticActive ? undefined : search.sort_by,
     order: semanticActive ? undefined : search.order,
+    ...(randomSeed != null ? { seed: randomSeed } : {}),
     ...semanticParams,
     ...filterParams,
   };
+
+  // 可见集合的标识: 由列表请求本身派生, 新增筛选项时不必记得同步这里.
+  const selectionScope = JSON.stringify(listQueryParams);
 
   const isList = search.view === "list";
   const { data: semanticStatus, refetch: refetchSemanticStatus } =
@@ -251,7 +212,10 @@ function MetaIndexPage() {
             ? t("semantic.noEmbeddings")
             : null;
   // 语义状态未返回或不可检索时不发送列表请求, 避免先按普通排序渲染一屏.
-  const listEnabled = !semanticActive || (semanticStatus != null && semanticNotice == null);
+  // 随机排序尚无种子时先不发请求: 否则首次进入与切换排序会各发一次注定 422 的请求.
+  const seedReady = search.sort_by !== "random" || search.seed != null;
+  const listEnabled =
+    seedReady && (!semanticActive || (semanticStatus != null && semanticNotice == null));
 
   const gridQuery = useInfiniteQuery({
     ...listMetadataInfiniteOptions({
@@ -301,17 +265,32 @@ function MetaIndexPage() {
     if (semanticMode) return;
     if (debounceRef.current) clearTimeout(debounceRef.current);
     debounceRef.current = setTimeout(() => {
+      debounceRef.current = undefined;
       void navigate({ search: (prev) => ({ ...prev, q: v || undefined, page: 1 }) });
     }, 300);
   }
 
   function submitSearch() {
+    clearTimeout(debounceRef.current);
     const value = searchInput.trim();
     void navigate({ search: (prev) => ({ ...prev, q: value || undefined, page: 1 }) });
   }
 
+  function clearKeyword() {
+    clearTimeout(debounceRef.current);
+    setSearchInput("");
+    void navigate({ search: (prev) => ({ ...prev, q: undefined, page: 1 }) });
+  }
+
+  function clearFilters() {
+    clearTimeout(debounceRef.current);
+    setSearchInput("");
+    void navigate({ search: clearMetadataBrowseFilters });
+  }
+
   function toggleSemantic() {
     // 切换搜索方式时清空输入, 避免将关键词作为画面描述提交, 或反向提交.
+    clearTimeout(debounceRef.current);
     setSearchInput("");
     void navigate({
       search: (prev) => ({
@@ -324,44 +303,30 @@ function MetaIndexPage() {
     });
   }
 
-  function appendFacet(kind: FacetKind, id: number) {
+  function setFacetIds(kind: FacetKind, ids: number[]) {
     void navigate({
-      search: (prev) => {
-        const next = addFacetId(
-          {
-            actor_id: prev.actor_id,
-            director_id: prev.director_id,
-            tag_id: prev.tag_id,
-            studio_id: prev.studio_id,
-            publisher_id: prev.publisher_id,
-            series_id: prev.series_id,
-            user_tag_id: prev.user_tag_id,
-          },
-          kind,
-          id,
-        );
-        return { ...prev, ...next, page: 1 };
-      },
+      search: (prev) =>
+        normalizeMetadataMatchAny({
+          ...prev,
+          [FACET_FILTER_PARAM[kind]]: ids.length > 0 ? ids : undefined,
+          page: 1,
+        }),
     });
   }
 
   function clearFacet(kind: FacetKind, id: number) {
     void navigate({
+      search: (prev) =>
+        normalizeMetadataMatchAny({ ...prev, ...removeFacetId(prev, kind, id), page: 1 }),
+    });
+  }
+
+  function setFacetMatch(kind: MetadataMatchGroup, matchAny: boolean) {
+    void navigate({
       search: (prev) => {
-        const next = removeFacetId(
-          {
-            actor_id: prev.actor_id,
-            director_id: prev.director_id,
-            tag_id: prev.tag_id,
-            studio_id: prev.studio_id,
-            publisher_id: prev.publisher_id,
-            series_id: prev.series_id,
-            user_tag_id: prev.user_tag_id,
-          },
-          kind,
-          id,
-        );
-        return { ...prev, ...next, page: 1 };
+        const next = (prev.match_any ?? []).filter((item) => item !== kind);
+        if (matchAny) next.push(kind);
+        return normalizeMetadataMatchAny({ ...prev, match_any: next, page: 1 });
       },
     });
   }
@@ -422,18 +387,21 @@ function MetaIndexPage() {
     });
   }
 
-  const active = activeFacetFilters(filters);
+  const activeKinds = FACET_KINDS.filter((kind) => facetIdsOf(filters, kind).length > 0);
   const hasActiveFilters =
-    active.length > 0 ||
+    activeKinds.length > 0 ||
     hasFiles !== null ||
     vr !== null ||
     phaseActive ||
     libraryIds.length > 0 ||
-    search.saved_query_id != null;
+    search.saved_query_id != null ||
+    search.kind != null ||
+    Boolean(search.q || searchInput);
 
   return (
     <BrowsePageShell
       fill={isList}
+      onClearFilters={hasActiveFilters ? clearFilters : undefined}
       // 搜索槽内另有语义切换按钮, 放宽到 560, 使输入框宽度接近其他页面的 480
       searchMaxWidth={560}
       title={<Title order={2}>{t("common:nav.meta")}</Title>}
@@ -533,10 +501,25 @@ function MetaIndexPage() {
             <HintedActionIcon
               variant={advancedOpen || hasFiles !== null || vr !== null ? "filled" : "default"}
               size={36}
-              onClick={() => setAdvancedOpen((v) => !v)}
+              aria-expanded={advancedOpen}
+              onClick={() => setBrowseFilterOpen("meta", !advancedOpen)}
               label={t("search.advanced")}
             >
               <IconFilter size={16} />
+            </HintedActionIcon>
+          )}
+          {search.sort_by === "random" && !semanticMode && (
+            <HintedActionIcon
+              variant="default"
+              size={36}
+              onClick={() =>
+                void navigate({
+                  search: (prev) => ({ ...prev, seed: newRandomSeed(), page: 1 }),
+                })
+              }
+              label={t("view.reshuffle")}
+            >
+              <IconRefresh size={16} />
             </HintedActionIcon>
           )}
           {semanticMode && (
@@ -563,8 +546,18 @@ function MetaIndexPage() {
               order={search.order}
               defaultSortBy="updated_at"
               defaultOrder="desc"
+              unorderedValues={UNORDERED_SORT_FIELDS}
               onChange={(sort_by, order) =>
-                void navigate({ search: (prev) => ({ ...prev, sort_by, order, page: 1 }) })
+                void navigate({
+                  search: (prev) => ({
+                    ...prev,
+                    sort_by,
+                    order,
+                    // 换到随机时立即给种子, 免得地址先到服务端再被补种改写.
+                    seed: sort_by === "random" ? newRandomSeed() : undefined,
+                    page: 1,
+                  }),
+                })
               }
             />
           )}
@@ -582,10 +575,12 @@ function MetaIndexPage() {
         <FacetFilterControls
           opened={narrowViewport || advancedOpen}
           filters={filters}
+          matchAny={search.match_any}
+          onMatchChange={setFacetMatch}
           libraryIds={libraryIds}
           libraries={libraries}
           onLibrariesChange={setLibraryFilter}
-          onSelect={appendFacet}
+          onFacetChange={setFacetIds}
           hasFiles={hasFiles}
           onHasFilesChange={setHasFilesFilter}
           vr={vr}
@@ -596,88 +591,127 @@ function MetaIndexPage() {
       }
     >
       {hasActiveFilters && (
-        <Group gap="xs">
-          {search.saved_query_id != null && (
-            <Group gap={4} wrap="nowrap">
-              <Badge variant="outline">
-                {t("common:nav.savedQueries")}: #{search.saved_query_id}
-              </Badge>
-              <ActionIcon
-                size="sm"
-                variant="subtle"
-                component="a"
-                href={`/saved-queries/${search.saved_query_id}`}
-                target="_blank"
-                rel="noreferrer"
-                aria-label={t("savedQueries:openData")}
-              >
-                <IconTable size={14} />
-              </ActionIcon>
-              <ActionIcon
-                size="sm"
-                variant="subtle"
-                color="gray"
-                onClick={() =>
-                  void navigate({
-                    search: (prev) => ({ ...prev, saved_query_id: undefined, page: 1 }),
-                  })
-                }
-                aria-label="clear"
-              >
-                <IconX size={14} />
-              </ActionIcon>
-            </Group>
-          )}
-          {libraryIds.length > 0 && (
-            <ActiveLibrariesChip
-              ids={libraryIds}
-              nameById={libraryNameById}
-              onClear={() => setLibraryFilter([])}
+        <BrowseFilterSummary onClear={clearFilters}>
+          {search.q && (
+            <BrowseFilterChip
+              color="gray"
+              label={`${semanticMode ? t("semantic.toggle") : t("search.keyword")}: ${search.q}`}
+              onRemove={clearKeyword}
             />
           )}
-          {hasFiles !== null && (
-            <ActiveHasFilesChip hasFiles={hasFiles} onClear={() => setHasFilesFilter(null)} />
+          {search.kind != null && (
+            <BrowseFilterChip
+              color="cyan"
+              label={`${t("search.imageSource")}: ${t(`semantic.kinds.${search.kind}`)}`}
+              onRemove={() =>
+                void navigate({ search: (prev) => ({ ...prev, kind: undefined, page: 1 }) })
+              }
+            />
           )}
-          {vr !== null && <ActiveVrChip vr={vr} onClear={() => setVrFilter(null)} />}
+          {search.saved_query_id != null && (
+            <BrowseFilterChip
+              color="violet"
+              label={`${t("common:nav.savedQueries")}: #${search.saved_query_id}`}
+              href={`/saved-queries/${search.saved_query_id}`}
+              linkLabel={t("savedQueries:openData")}
+              onRemove={() =>
+                void navigate({
+                  search: (prev) => ({ ...prev, saved_query_id: undefined, page: 1 }),
+                })
+              }
+            />
+          )}
+          {activeKinds.map((kind) => {
+            const ids = facetIdsOf(filters, kind);
+            const title = t(`browse.kinds.${kind}`);
+            const mode =
+              ids.length > 1 && isMetadataMatchKind(kind)
+                ? search.match_any?.includes(kind)
+                  ? "any"
+                  : "all"
+                : undefined;
+            return (
+              <BrowseAppliedFacetGroup
+                key={kind}
+                kind={kind}
+                ids={ids}
+                label={title}
+                match={mode}
+                onRemove={(id) => clearFacet(kind, id)}
+                onRemoveAll={() => setFacetIds(kind, [])}
+              />
+            );
+          })}
+          {libraryIds.length > 0 && (
+            <BrowseFilterGroup
+              color="lime"
+              label={t("search.library")}
+              preview={libraryNameById.get(libraryIds[0]) ?? "#" + libraryIds[0]}
+              count={libraryIds.length}
+              onRemove={() => setLibraryFilter([])}
+            >
+              {libraryIds.map((id) => (
+                <BrowseFilterChip
+                  key={id}
+                  color="lime"
+                  label={libraryNameById.get(id) ?? `#${id}`}
+                  onRemove={() =>
+                    setLibraryFilter(libraryIds.filter((selectedId) => selectedId !== id))
+                  }
+                />
+              ))}
+            </BrowseFilterGroup>
+          )}
+          {hasFiles !== null && (
+            <BrowseFilterChip
+              color="green"
+              label={`${t("search.hasFiles")}: ${hasFiles ? t("search.hasFilesYes") : t("search.hasFilesNo")}`}
+              onRemove={() => setHasFilesFilter(null)}
+            />
+          )}
+          {vr !== null && (
+            <BrowseFilterChip
+              color="blue"
+              label={`${t("search.vr")}: ${vr ? t("search.yes") : t("search.no")}`}
+              onRemove={() => setVrFilter(null)}
+            />
+          )}
           {filePhase.has_subtitle !== null && (
-            <ActiveTriChip
+            <BrowseFilterChip
+              color="teal"
               label={`${t("search.hasSubtitle")}: ${filePhase.has_subtitle ? t("search.yes") : t("search.no")}`}
-              onClear={() => setFilePhaseFilter({ ...filePhase, has_subtitle: null })}
+              onRemove={() => setFilePhaseFilter({ ...filePhase, has_subtitle: null })}
             />
           )}
           {filePhase.uncensored !== null && (
-            <ActiveTriChip
+            <BrowseFilterChip
+              color="red"
               label={`${t("search.uncensored")}: ${filePhase.uncensored ? t("search.yes") : t("search.no")}`}
-              onClear={() => setFilePhaseFilter({ ...filePhase, uncensored: null })}
+              onRemove={() => setFilePhaseFilter({ ...filePhase, uncensored: null })}
             />
           )}
           {filePhase.mosaic != null && (
-            <ActiveTriChip
+            <BrowseFilterChip
+              color="orange"
               label={`${t("search.mosaic")}: ${t(`search.mosaics.${filePhase.mosaic}`)}`}
-              onClear={() => setFilePhaseFilter({ ...filePhase, mosaic: null })}
+              onRemove={() => setFilePhaseFilter({ ...filePhase, mosaic: null })}
             />
           )}
           {filePhase.definition != null && (
-            <ActiveTriChip
+            <BrowseFilterChip
+              color="indigo"
               label={`${t("search.definition")}: ${filePhase.definition}`}
-              onClear={() => setFilePhaseFilter({ ...filePhase, definition: null })}
+              onRemove={() => setFilePhaseFilter({ ...filePhase, definition: null })}
             />
           )}
           {filePhase.content_type != null && (
-            <ActiveTriChip
+            <BrowseFilterChip
+              color="grape"
               label={`${t("search.contentType")}: ${t(`search.contentTypes.${filePhase.content_type}`)}`}
-              onClear={() => setFilePhaseFilter({ ...filePhase, content_type: null })}
+              onRemove={() => setFilePhaseFilter({ ...filePhase, content_type: null })}
             />
           )}
-          {active.map(({ kind, id }) => (
-            <ActiveFacetChip
-              key={`${kind}-${id}`}
-              kind={kind}
-              id={id}
-              onClear={() => clearFacet(kind, id)}
-            />
-          ))}
-        </Group>
+        </BrowseFilterSummary>
       )}
 
       {semanticNotice != null ? (
@@ -686,9 +720,9 @@ function MetaIndexPage() {
         </Alert>
       ) : isList ? (
         <MetaTable
-          key={listLimit}
+          selectionScope={selectionScope}
           items={listQuery.data?.items ?? []}
-          isLoading={listQuery.isLoading}
+          isLoading={!seedReady || listQuery.isLoading}
           total={total}
           page={search.page}
           sortBy={search.sort_by}
@@ -701,7 +735,7 @@ function MetaIndexPage() {
           <PosterGrid
             layout="adaptive"
             items={gridItems}
-            loading={gridQuery.isLoading && gridItems.length === 0}
+            loading={!seedReady || (gridQuery.isLoading && gridItems.length === 0)}
             emptyMessage={t("empty")}
             imageUrlOf={(item) => {
               const hit = semanticHits.get(item.id);

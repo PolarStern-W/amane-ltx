@@ -311,7 +311,8 @@ function CatalogKindPage() {
     >
       {isList ? (
         <CatalogFacetTable
-          key={listLimit}
+          // 可见集合变了就清空多选, 但组件不重挂载: 局部状态 (新建标签名) 不该被筛选动作抹掉.
+          selectionScope={`${kind}:${search.q ?? ""}:${supportsFavorite ? (search.favorite ?? "") : ""}:${search.sort_by ?? "name"}:${search.order ?? "asc"}`}
           kind={kind}
           items={data?.items ?? []}
           isLoading={isLoading}

@@ -73,13 +73,22 @@ CASES: list[object] = [
     _Case("MIDV-123-U.mp4", mosaic="cracked", number="MIDV-123"),
     _Case("MIDV-123-C-U.mp4", has_subtitle=True, mosaic="cracked", number="MIDV-123"),
     _Case("MIDV-123-U-CD1.mp4", cd=1, mosaic="cracked", number="MIDV-123"),
-    # -LTX 是 LTX 标记; 后面还可跟中字 / 分辨率. 裸 LTX 不是标记, LTX 优先于破解
+    # -LTX / _LTX 是 LTX 标记; 后面还可跟中字 / 分辨率. 裸 LTX 不是标记, LTX 优先于破解与 restored
     _Case("SNIS-576-LTX.mp4", mosaic="ltx", number="SNIS-576"),
     _Case("IPX-750-LTX-4K.mp4", mosaic="ltx", definition="4K", number="IPX-750"),
     _Case("MIDV-123-LTX-C.mp4", has_subtitle=True, mosaic="ltx", number="MIDV-123"),
+    _Case("SNOS-461_restored_LTX_wm.mp4", mosaic="ltx", number="SNOS-461"),
+    _Case("IPX-811_ltx.mp4", mosaic="ltx", number="IPX-811"),
+    _Case("IPZZ-034-C_LTX_4K.mp4", has_subtitle=True, mosaic="ltx", definition="4K", number="IPZZ-034"),
+    _Case("SNOS-461_LTX2.mp4", number="SNOS-461"),
     _Case("MIDV-123-ltx.mp4", mosaic="ltx", number="MIDV-123"),
     _Case("MIDV-123-破解-LTX.mp4", mosaic="ltx", number="MIDV-123"),
     _Case("LTX-123.mp4", number="LTX-123"),
+    _Case("SSIS-950.RESTORED.mp4", mosaic="cracked", number="SSIS-950"),
+    _Case("SSIS-950-restored.mp4", mosaic="cracked", number="SSIS-950"),
+    _Case("WAAA-288_restored_wm.mp4", mosaic="cracked", number="WAAA-288"),
+    _Case("SSIS-950_unrestored.mp4", number="SSIS-950"),
+    _Case("SSIS-950_restored2.mp4", number="SSIS-950"),
     _Case("HEYZO-123.mp4", number="HEYZO-123"),
     _Case("HEYZO-123-1080p.mp4", definition="1080p", number="HEYZO-123"),
     _Case("HEYZO-123-流出.mp4", mosaic="leaked", number="HEYZO-123"),
@@ -122,7 +131,11 @@ CASES: list[object] = [
     _Case("ABC-123 4K.mp4", definition="4K", number="ABC-123"),
     _Case("ABC-123 1080p uncensored.mp4", mosaic="uncensored", definition="1080p", number="ABC-123"),
     # 帧率后缀仍识别分辨率
+    _Case("ABC-123.8K120.mp4", definition="8K", number="ABC-123"),
+    _Case("ABC-123.4k60.hevc.mp4", definition="4K", number="ABC-123"),
     _Case("ABC-123.1080p60.mp4", definition="1080p", number="ABC-123"),
+    _Case("ABC-123.1080p50.mp4", definition="1080p", number="ABC-123"),
+    _Case("ABC-123.1080p240.mp4", definition="1080p", number="ABC-123"),
     _Case("ABC-123.2160p30.mp4", definition="4K", number="ABC-123"),
     # 帧率 / 位深标记整段剥除: 尾段不得被无短横线素人规则吸成番号
     _Case("/media/ABC-123-60FPS-98T.mp4", number="ABC-123", content_type=ContentType.CENSORED),
@@ -149,6 +162,10 @@ CASES: list[object] = [
     _Case("SKYHD-172.mp4", number="SKYHD-172"),
     _Case("ABC-123.HDTV.mp4", number="ABC-123"),
     _Case("ABC-123.4KS.mp4", number="ABC-123"),
+    _Case("4k688.com@ABC-123.mp4", number="ABC-123"),
+    _Case("4k688.com@ABC-123.1080p.mp4", definition="1080p", number="ABC-123"),
+    _Case("ABC-123.8k688.mp4", number="ABC-123"),
+    _Case("ABC-123.1080p600.mp4", number="ABC-123"),
     _Case("ABC-2160.mp4"),
     _Case("ABC-123.1080.mp4", number="ABC-123"),
     # 带 p 的分辨率片段整段剥除, 数字不并入番号
@@ -244,6 +261,13 @@ CASES: list[object] = [
     _Case("/media/SSNI00321.mp4", number="SSNI-321", content_type=ContentType.CENSORED),
     _Case("/media/Mywife No.1234.mp4", number="Mywife No.1234", content_type=ContentType.CENSORED),
     _Case("/media/Vixen.23.04.15.mp4", content_type=ContentType.WESTERN),
+    # 片商名带 `.` 与成对括号时不截断: 截断会把检索词变成 Com / SEXTURYVIDEO-20
+    _Case("/欧美/Tushy/Tushy.com.23.12.05.mp4", number="Tushycom.23.12.05", content_type=ContentType.WESTERN),
+    _Case(
+        "/欧美/21 Sextury/21SexturyVideo(Pulse).20.05.12.mp4",
+        number="21sexturyvideo(pulse).20.05.12",
+        content_type=ContentType.WESTERN,
+    ),
     # --- 完整路径: 马赛克可从目录名整段补; 分辨率仍只看文件名 ---
     _Case(
         "/media/uncensored/4K/MIDV-123.mp4",
@@ -416,6 +440,8 @@ PREFIX_SUFFIX_CASES: list[tuple[str, str, str]] = [
     ("HEYZO-1234", "HEYZO", "1234"),
     ("HEYDOUGA-4037-1002", "HEYDOUGA", "4037-1002"),
     ("vixen.23.04.15", "VIXEN", "23.04.15"),
+    ("tushycom.23.12.05", "TUSHYCOM", "23.12.05"),
+    ("21sexturyvideo(pulse).20.05.12", "21SEXTURYVIDEO(PULSE)", "20.05.12"),
     ("MKY-HS-001", "MKY-HS", "001"),
     ("H4610-ki123456", "H4610", "ki123456"),
     ("R18-292", "R18", "292"),

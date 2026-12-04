@@ -67,6 +67,7 @@
 | 入库 | `MediaFile` 登记 | 写入数据库 (写落库) |
 | 库 | `Library` (媒体库) | 数据库 (写 DB 或数据库) |
 | 中字 | `has_subtitle` (影片带中文字幕) | 字幕文件 (`subtitle`) |
+| 关联字幕 | 与该视频配对的外挂字幕 (`is_subtitle_of`) | 同目录任意字幕 |
 | 元数据 | `Metadata` 携带的数据本身 (元数据缓存) | 片库页 (`meta`, 用户层写「片库」) |
 | 简介 | 演员档案文本 (`overview`) | 影片剧情 (`plot`) |
 | 关联文件 | `connections` / `has_files` / `file_count` 三处同词 | 其它列表 |
@@ -75,6 +76,8 @@
 | 提供者 | 插件返回的来源对象 (`provider`) | 上游模型服务 (用户层写「供应商」) |
 | 能力 | 来源声明的能力 (`SourceCapability`) | 助理的工具组 (`Capability`, 写工具组) |
 | 黑名单 | 文件黑名单正则、清理清单的命中原因 | `FacetRuleAction.BLOCK` (写剔除)、`field_blacklist` (写字段排除) |
+| 功能标签 | 某项功能按名称占用的 `UserTag` (`feature_tags`); 名称只作锚点, 改名不迁移标记 | 新的分类种类、`FacetRule` 的目标 |
+| 收藏 (影片 / 演员) | 写入 `feature_tags.favorite` 名用户标签的挂载, 响应以 `is_favorite` 暴露 | 分类的 `is_favorite` 列 (写「分类收藏」) |
 
 ## 定名
 

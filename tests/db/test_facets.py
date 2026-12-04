@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
 from sqlmodel import col, select
@@ -20,7 +20,8 @@ from amane.db.models import (
     SortOrder,
     UserTag,
 )
-from amane.db.repo_types import ActorBrowseParams, FacetBatchResult
+from amane.db.repo_types import ActorBrowseParams, FacetBatchResult, MetadataMatchGroup
+from amane.db.repos.facet_helpers import _set_facet_rule
 from amane.enums import ActorGender
 
 if TYPE_CHECKING:
@@ -172,7 +173,7 @@ class TestUserTagsAndComments:
         await repo.update_user_tag(tag.id, name="favorite")
         updated = await repo.get_user_tag(tag.id)
         assert updated is not None and updated.name == "favorite"
-        assert await repo.delete_user_tag(tag.id) is True
+        assert (await repo.batch_delete_facets(FacetKind.USER_TAG, [tag.id]))[0] == 1
 
     async def test_ensure_user_tags_reuses_existing(self, repo: Repository) -> None:
         """名称已存在时复用原行, 不新建也不报错; 返回与入参同序."""
@@ -268,24 +269,59 @@ class TestFacetFilterCombine:
         assert n == 1
         assert items[0].number == "SSIS-001"
 
-    async def test_multi_actor_and(self, repo: Repository) -> None:
-        await repo.upsert_metadata(number="MA-001", actors=["Alice", "Bob"])
-        await repo.upsert_metadata(number="MA-002", actors=["Alice"])
-        await repo.upsert_metadata(number="MA-003", actors=["Bob", "Carol"])
-        actors, _ = await repo.list_facets(FacetKind.ACTOR)
-        by_name = {a.name: a.id for a in actors}
-        items, n = await repo.list_metadata(actor_ids=[by_name["Alice"], by_name["Bob"]])
-        assert n == 1 and items[0].number == "MA-001"
+    async def test_relation_groups_match_independently(self, repo: Repository) -> None:
+        first = await repo.upsert_metadata(
+            number="MA-001", actors=["Alice"], directors=["DirA", "DirB"], tags=["t1", "t2"]
+        )
+        second = await repo.upsert_metadata(number="MA-002", actors=["Bob"], directors=["DirB"], tags=["t2"])
+        both = await repo.upsert_metadata(
+            number="MA-003", actors=["Alice", "Bob"], directors=["DirA", "DirB"], tags=["t1", "t2"]
+        )
+        await repo.upsert_metadata(number="MA-004")
+        await repo.upsert_metadata(number="MA-005", actors=["Alice", "Bob"], tags=["t1"])
+        await repo.upsert_metadata(number="MA-006", tags=["t1", "t2"])
+        await repo.upsert_metadata(number="OTHER-001", actors=["Alice", "Bob"], tags=["t1", "t2"])
+        assert first.id is not None and second.id is not None and both.id is not None
+        user_a, user_b = await _tag_ids(repo, "user a", "user b")
+        await repo.apply_metadata_user_tags([first.id, both.id], [user_a], action="attach")
+        await repo.apply_metadata_user_tags([second.id, both.id], [user_b], action="attach")
+        actor_ids = [await _facet_id(repo, FacetKind.ACTOR, name) for name in ("Alice", "Bob")]
+        tag_ids = [await _facet_id(repo, FacetKind.TAG, name) for name in ("t1", "t2")]
+        director_ids = [await _facet_id(repo, FacetKind.DIRECTOR, name) for name in ("DirA", "DirB")]
 
-    async def test_multi_tag_and_with_actor(self, repo: Repository) -> None:
-        await repo.upsert_metadata(number="MT-001", actors=["Alice"], tags=["t1", "t2"])
-        await repo.upsert_metadata(number="MT-002", actors=["Alice"], tags=["t1"])
-        await repo.upsert_metadata(number="MT-003", actors=["Bob"], tags=["t1", "t2"])
-        actors, _ = await repo.list_facets(FacetKind.ACTOR, search="Alice")
-        tags, _ = await repo.list_facets(FacetKind.TAG)
-        by_tag = {t.name: t.id for t in tags}
-        items, n = await repo.list_metadata(actor_ids=[actors[0].id], tag_ids=[by_tag["t1"], by_tag["t2"]])
-        assert n == 1 and items[0].number == "MT-001"
+        for groups, expected in (
+            ((), {"MA-003"}),
+            ((MetadataMatchGroup.ACTOR,), {"MA-001", "MA-003"}),
+            ((MetadataMatchGroup.TAG,), {"MA-003", "MA-005"}),
+            ((MetadataMatchGroup.ACTOR, MetadataMatchGroup.TAG), {"MA-001", "MA-002", "MA-003", "MA-005"}),
+        ):
+            items, total = await repo.list_metadata(
+                keyword="MA-", actor_ids=actor_ids, tag_ids=tag_ids, match_any=groups
+            )
+            assert (total, {item.number for item in items}) == (len(expected), expected), groups
+
+        for groups, expected in (
+            ((), {"MA-003"}),
+            ((MetadataMatchGroup.DIRECTOR,), {"MA-003"}),
+            ((MetadataMatchGroup.USER_TAG,), {"MA-001", "MA-003"}),
+            ((MetadataMatchGroup.DIRECTOR, MetadataMatchGroup.USER_TAG), {"MA-001", "MA-002", "MA-003"}),
+        ):
+            items, total = await repo.list_metadata(
+                director_ids=director_ids, user_tag_ids=[user_a, user_b], match_any=groups
+            )
+            assert (total, {item.number for item in items}) == (len(expected), expected), groups
+
+        for selected, groups, expected in (
+            ([], (MetadataMatchGroup.ACTOR,), {"MA-001", "MA-002", "MA-003", "MA-004", "MA-005", "MA-006"}),
+            ([actor_ids[0]], (), {"MA-001", "MA-003", "MA-005"}),
+            ([actor_ids[0]], (MetadataMatchGroup.ACTOR,), {"MA-001", "MA-003", "MA-005"}),
+            ([*actor_ids, actor_ids[0]], (), {"MA-003", "MA-005"}),
+            ([*actor_ids, actor_ids[0], 99999], (), set()),
+            ([*actor_ids, actor_ids[0], 99999], (MetadataMatchGroup.ACTOR,), {"MA-001", "MA-002", "MA-003", "MA-005"}),
+            ([99999], (MetadataMatchGroup.ACTOR,), set()),
+        ):
+            items, total = await repo.list_metadata(keyword="MA-", actor_ids=selected, match_any=groups)
+            assert (total, {item.number for item in items}) == (len(expected), expected), (selected, groups)
 
     async def test_multi_studio_or(self, repo: Repository) -> None:
         await repo.upsert_metadata(number="MS-001", studio="StudioA")
@@ -432,6 +468,13 @@ async def _seed_scalar(repo: Repository, number: str, kind: FacetKind, value: st
     raise ValueError(kind)
 
 
+async def _seed_for_kind(repo: Repository, number: str, kind: FacetKind, name: str):
+    """按 kind 的分型选择标量或链接字段写入单个名字."""
+    if kind in (FacetKind.ACTOR, FacetKind.DIRECTOR, FacetKind.TAG):
+        return await _seed_list(repo, number, kind, [name])
+    return await _seed_scalar(repo, number, kind, name)
+
+
 def _list_names(meta: Metadata, kind: FacetKind) -> list[str]:
     if kind == FacetKind.ACTOR:
         return meta.actors
@@ -540,7 +583,7 @@ class TestFacetRenameMergeDelete:
             meta = await _seed_list(repo, f"BL-{kind}-1", kind, ["Alice", "Bob"])
             assert meta.id is not None
             facet_id = await _facet_id(repo, kind, "Alice")
-            assert await repo.delete_facet(kind, facet_id) is True
+            assert (await repo.batch_delete_facets(kind, [facet_id], add_rule=True))[0] == 1
             got = await repo.get_metadata(meta.id)
             assert got is not None
             assert "Alice" not in _list_names(got, kind)
@@ -583,7 +626,7 @@ class TestFacetRenameMergeDelete:
             bid_b = await _facet_id(repo, kind, "BlkB")
             assert await repo.merge_facets(kind, bid_b, [bid_a]) is not None
             bid_b2 = await _facet_id(repo, kind, "BlkB")
-            assert await repo.delete_facet(kind, bid_b2) is True
+            assert (await repo.batch_delete_facets(kind, [bid_b2], add_rule=True))[0] == 1
             blocked = {r.source_name: r for r in await repo.list_facet_rules(kind)}
             assert blocked["BlkA"].action == FacetRuleAction.BLOCK
             assert blocked["BlkB"].action == FacetRuleAction.BLOCK
@@ -592,7 +635,37 @@ class TestFacetRenameMergeDelete:
             assert kept is not None
             assert _list_names(kept, kind) == ["Keep"]
 
-        assert await repo.delete_facet(FacetKind.ACTOR, 9999) is False
+        assert (await repo.batch_delete_facets(FacetKind.ACTOR, [9999]))[0] == 0
+
+    @pytest.mark.parametrize("kind", [FacetKind.STUDIO, FacetKind.TAG])
+    async def test_delete_rule_strips_inbound_alias_names(self, repo: Repository, kind: FacetKind) -> None:
+        """写 block 会把入边别名一并压成 block, 那些名字同样失效, 须从真值剔除.
+
+        覆盖「规则行指向该名字、真值仍留着旧名」的遗留形态: 正常改名与合并都会同步改写真值,
+        不会产生这种状态; 这里直写规则行来构造, 守的是删除路径与 ``_upsert_block`` 返回值
+        的一致性.
+        """
+        legacy, target = ("OldName", "NewName") if kind is FacetKind.STUDIO else ("OldTag", "NewTag")
+        await _seed_for_kind(repo, f"AL-{kind}-1", kind, legacy)
+        await _seed_for_kind(repo, f"AL-{kind}-2", kind, target)
+        target_id = await _facet_id(repo, kind, target)
+        async with repo._session() as session:
+            await _set_facet_rule(session, kind, legacy, FacetRuleAction.ALIAS, target)
+            await session.commit()
+
+        assert (await repo.batch_delete_facets(kind, [target_id], add_rule=True))[0] == 1
+
+        for suffix in ("1", "2"):
+            meta = await repo.get_metadata_by_number(f"AL-{kind}-{suffix}")
+            assert meta is not None
+            if kind is FacetKind.STUDIO:
+                assert _scalar_name(meta, kind) is None
+            else:
+                assert _list_names(meta, kind) == []
+
+        rules = {r.source_name: r for r in await repo.list_facet_rules(kind)}
+        assert rules[target].action == FacetRuleAction.BLOCK
+        assert rules[legacy].action == FacetRuleAction.BLOCK
 
     async def test_user_tag_rename_merge_delete(self, repo: Repository) -> None:
         tag = await _tag(repo, "old")
@@ -640,7 +713,7 @@ class TestFacetRenameMergeDelete:
 
         doomed = await _tag(repo, "doomed")
         assert doomed.id is not None
-        assert await repo.delete_facet(FacetKind.USER_TAG, doomed.id) is True
+        assert (await repo.batch_delete_facets(FacetKind.USER_TAG, [doomed.id]))[0] == 1
         with pytest.raises(ValueError):
             await repo.list_facet_rules(FacetKind.USER_TAG)
 
@@ -662,11 +735,11 @@ class TestFacetRenameMergeDelete:
         meta = await repo.upsert_metadata(number="RULE-1", actors=["Alice"])
         assert meta.id is not None
         facet_id = await _facet_id(repo, FacetKind.ACTOR, "Alice")
-        assert await repo.delete_facet(FacetKind.ACTOR, facet_id) is True
+        assert (await repo.batch_delete_facets(FacetKind.ACTOR, [facet_id], add_rule=True))[0] == 1
         rules = await repo.list_facet_rules(FacetKind.ACTOR)
         rule = next(r for r in rules if r.source_name == "Alice")
         assert rule.id is not None
-        assert await repo.delete_facet_rule(FacetKind.ACTOR, rule.id) is True
+        assert (await repo.batch_delete_facet_rules(FacetKind.ACTOR, [rule.id]))[0] == 1
         await repo.upsert_metadata(number=meta.number, actors=["Alice"])
         got = await repo.get_metadata(meta.id)
         assert got is not None
@@ -813,22 +886,33 @@ class TestFacetFavorites:
 
 class TestActorUserTags:
     async def test_apply_list_and_filter(self, repo: Repository) -> None:
-        await repo.upsert_metadata(number="AUT-001", actors=["Alice", "Bob", "Carol"])
+        await repo.upsert_metadata(number="AUT-001", actors=["Alice", "Bob", "Carol", "Dave"])
         alice = await _facet_id(repo, FacetKind.ACTOR, "Alice")
         bob = await _facet_id(repo, FacetKind.ACTOR, "Bob")
         carol = await _facet_id(repo, FacetKind.ACTOR, "Carol")
+        dave = await _facet_id(repo, FacetKind.ACTOR, "Dave")
         fav_id, later_id = await _tag_ids(repo, "收藏", "稍后看")
 
         assert await repo.apply_actor_user_tags([alice, bob, 9999], [fav_id, later_id], action="attach") == (2, 0, 1)
         assert [t.name for t in await repo.list_actor_user_tags(alice)] == ["收藏", "稍后看"]
-        # 挂载后即成为演员列表的筛选条件, 多值为 AND
-        items, total = await repo.browse_actors(ActorBrowseParams(user_tag_ids=[fav_id]))
-        assert total == 2 and {i.name for i in items} == {"Alice", "Bob"}
-        items, total = await repo.browse_actors(ActorBrowseParams(user_tag_ids=[fav_id, later_id]))
-        assert total == 2
         await repo.apply_actor_user_tags([bob], [later_id], action="detach")
-        items, total = await repo.browse_actors(ActorBrowseParams(user_tag_ids=[fav_id, later_id]))
-        assert total == 1 and items[0].name == "Alice"
+        await repo.apply_actor_user_tags([dave], [later_id], action="attach")
+        many_ids = [fav_id, *range(10000, 11100)]
+        for params, expected in (
+            (ActorBrowseParams(user_tag_ids=[fav_id]), {"Alice", "Bob"}),
+            (ActorBrowseParams(user_tag_ids=[fav_id, later_id, fav_id]), {"Alice"}),
+            (
+                ActorBrowseParams(user_tag_ids=[fav_id, later_id, fav_id], user_tag_match="any"),
+                {"Alice", "Bob", "Dave"},
+            ),
+            (ActorBrowseParams(user_tag_ids=[later_id, 9999], user_tag_match="any", search="ave"), {"Dave"}),
+            (ActorBrowseParams(user_tag_ids=[], user_tag_match="any"), {"Alice", "Bob", "Carol", "Dave"}),
+            (ActorBrowseParams(user_tag_ids=[9999], user_tag_match="any"), set()),
+            (ActorBrowseParams(user_tag_ids=many_ids), set()),
+            (ActorBrowseParams(user_tag_ids=many_ids, user_tag_match="any"), {"Alice", "Bob"}),
+        ):
+            items, total = await repo.browse_actors(params)
+            assert (total, {item.name for item in items}) == (len(expected), expected), params
         assert await repo.list_actor_user_tags(carol) == []
 
     async def test_apply_unknown_tag_raises(self, repo: Repository) -> None:
@@ -844,7 +928,7 @@ class TestActorUserTags:
         alice = await _facet_id(repo, FacetKind.ACTOR, "Alice")
         (tag_id,) = await _tag_ids(repo, "收藏")
         await repo.apply_actor_user_tags([alice], [tag_id], action="attach")
-        assert await repo.delete_user_tag(tag_id) is True
+        assert (await repo.batch_delete_facets(FacetKind.USER_TAG, [tag_id]))[0] == 1
         assert await repo.list_actor_user_tags(alice) == []
 
     async def test_delete_actor_clears_links(self, repo: Repository) -> None:
@@ -852,7 +936,7 @@ class TestActorUserTags:
         alice = await _facet_id(repo, FacetKind.ACTOR, "Alice")
         (tag_id,) = await _tag_ids(repo, "收藏")
         await repo.apply_actor_user_tags([alice], [tag_id], action="attach")
-        assert await repo.delete_facet(FacetKind.ACTOR, alice) is True
+        assert (await repo.batch_delete_facets(FacetKind.ACTOR, [alice], add_rule=True))[0] == 1
         async with repo._session() as session:
             remaining = (await session.exec(select(ActorUserTag).where(col(ActorUserTag.actor_id) == alice))).all()
             assert list(remaining) == []
@@ -889,3 +973,156 @@ class TestActorUserTags:
         async with repo._session() as session:
             orphans = (await session.exec(select(ActorUserTag).where(col(ActorUserTag.actor_id) == source_id))).all()
             assert list(orphans) == []
+
+
+class TestDeleteWithoutRule:
+    """删除默认不写规则: 名字会在下次刮削复活, 由用户显式选择."""
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_delete_leaves_rule_table_untouched(self, repo: Repository) -> None:
+        await repo.upsert_metadata(number="DEL-1", series="被删系列", tags=["被删标签"])
+        series_id = await _facet_id(repo, FacetKind.SERIES, "被删系列")
+        tag_id = await _facet_id(repo, FacetKind.TAG, "被删标签")
+
+        assert (await repo.batch_delete_facets(FacetKind.SERIES, [series_id]))[0] == 1
+        assert (await repo.batch_delete_facets(FacetKind.TAG, [tag_id]))[0] == 1
+
+        assert await repo.list_facet_rules(FacetKind.SERIES) == []
+        assert await repo.list_facet_rules(FacetKind.TAG) == []
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_delete_with_rule_blocks_name(self, repo: Repository) -> None:
+        await repo.upsert_metadata(number="DEL-2", series="拉黑系列")
+        series_id = await _facet_id(repo, FacetKind.SERIES, "拉黑系列")
+
+        assert (await repo.batch_delete_facets(FacetKind.SERIES, [series_id], add_rule=True))[0] == 1
+
+        rules = await repo.list_facet_rules(FacetKind.SERIES)
+        assert [(rule.source_name, rule.action) for rule in rules] == [("拉黑系列", FacetRuleAction.BLOCK)]
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_deleted_name_revives_without_rule(self, repo: Repository) -> None:
+        """不写规则时, 同名再刮削会新建实体而不是被剔除."""
+        await repo.upsert_metadata(number="DEL-3", series="复活系列")
+        series_id = await _facet_id(repo, FacetKind.SERIES, "复活系列")
+        assert (await repo.batch_delete_facets(FacetKind.SERIES, [series_id]))[0] == 1
+
+        refreshed = await repo.upsert_metadata(number="DEL-3", series="复活系列")
+
+        assert refreshed.series == "复活系列"
+        assert await repo.list_facet_rules(FacetKind.SERIES) == []
+
+
+@pytest.mark.asyncio(loop_scope="function")
+class TestBatchDeleteFacets:
+    """批量删除的计数口径与整批写入: 一次事务, add_rule 对整批成立."""
+
+    async def _mixed(self, repo: Repository) -> tuple[int, int, int]:
+        await repo.upsert_metadata(number="BDF-1", tags=["BatchA", "BatchB"], studio="BatchStudio")
+        await repo.upsert_metadata(number="BDF-2", tags=["BatchA", "KeepBatch"])
+        tag_a = await _facet_id(repo, FacetKind.TAG, "BatchA")
+        tag_b = await _facet_id(repo, FacetKind.TAG, "BatchB")
+        studio = await _facet_id(repo, FacetKind.STUDIO, "BatchStudio")
+        return tag_a, tag_b, studio
+
+    async def test_counts_dedupes_and_skips_missing(self, repo: Repository) -> None:
+        """重复 id 只处理一次, 不存在的 id 计入 missing; 计数之和等于去重后的条目数."""
+        tag_a, tag_b, _studio = await self._mixed(repo)
+
+        deleted, missing = await repo.batch_delete_facets(FacetKind.TAG, [tag_a, tag_b, tag_a, 9999])
+        assert (deleted, missing) == (2, 1)
+        assert await repo.get_facet(FacetKind.TAG, tag_a) is None
+        assert await repo.get_facet(FacetKind.TAG, tag_b) is None
+
+        # 已在目标态的实体不存在, 再删一次全部计入 missing
+        assert await repo.batch_delete_facets(FacetKind.TAG, [tag_a, tag_b]) == (0, 2)
+        # 空列表不发语句
+        assert await repo.batch_delete_facets(FacetKind.TAG, []) == (0, 0)
+
+    async def test_add_rule_applies_to_whole_batch(self, repo: Repository) -> None:
+        """add_rule 是请求级选项: 整批的名字都进剔除规则表, 真值里一并移除."""
+        tag_a, tag_b, _studio = await self._mixed(repo)
+
+        deleted, missing = await repo.batch_delete_facets(FacetKind.TAG, [tag_a, tag_b], add_rule=True)
+        assert (deleted, missing) == (2, 0)
+
+        rules = {rule.source_name: rule.action for rule in await repo.list_facet_rules(FacetKind.TAG)}
+        assert rules == {"BatchA": "block", "BatchB": "block"}
+        survivors = (await repo.list_facets(FacetKind.TAG, limit=10))[0]
+        assert [item.name for item in survivors] == ["KeepBatch"]
+
+    async def test_without_rule_revives_on_next_scrape(self, repo: Repository) -> None:
+        """不写规则时只删实体: 同名再刮削会重建, 不留下规则."""
+        tag_a, _tag_b, studio = await self._mixed(repo)
+        assert await repo.batch_delete_facets(FacetKind.TAG, [tag_a]) == (1, 0)
+        assert await repo.batch_delete_facets(FacetKind.STUDIO, [studio]) == (1, 0)
+        assert await repo.list_facet_rules(FacetKind.TAG) == []
+
+        revived = await repo.upsert_metadata(number="BDF-3", tags=["BatchA"], studio="BatchStudio")
+        assert revived.tags == ["BatchA"]
+        assert revived.studio == "BatchStudio"
+
+    @pytest.mark.parametrize(
+        ("delete_rules", "kind"),
+        [
+            # user_tag 可删除但无规则表: 只有规则路径拒绝它.
+            (False, cast("FacetKind", "not_a_kind")),
+            (True, cast("FacetKind", "not_a_kind")),
+            (True, FacetKind.USER_TAG),
+        ],
+    )
+    async def test_rejects_kind_without_support(self, repo: Repository, delete_rules: bool, kind: FacetKind) -> None:
+        """未知 kind 与无规则表的 kind 都是调用方错误, 不能静默返回 (0, 0)."""
+        with pytest.raises(ValueError):
+            if delete_rules:
+                await repo.batch_delete_facet_rules(kind, [1])
+            else:
+                await repo.batch_delete_facets(kind, [1])
+
+
+@pytest.mark.asyncio(loop_scope="function")
+class TestBatchDeleteFacetRules:
+    """规则批量删除: 按 kind 过滤, 跨分类与不存在的 id 计入 missing."""
+
+    async def _seed(self, repo: Repository) -> dict[str, int]:
+        await repo.upsert_metadata(number="BDR-1", actors=["RuleBatchA", "RuleBatchB"], tags=["RuleBatchTag"])
+        ids: dict[str, int] = {}
+        for kind, names in ((FacetKind.ACTOR, ["RuleBatchA", "RuleBatchB"]), (FacetKind.TAG, ["RuleBatchTag"])):
+            for name in names:
+                facet_id = await _facet_id(repo, kind, name)
+                assert await repo.batch_delete_facets(kind, [facet_id], add_rule=True) == (1, 0)
+        for rule in await repo.list_facet_rules(FacetKind.ACTOR):
+            ids[rule.source_name] = cast("int", rule.id)
+        for rule in await repo.list_facet_rules(FacetKind.TAG):
+            ids[rule.source_name] = cast("int", rule.id)
+        return ids
+
+    async def test_kind_scope_and_missing(self, repo: Repository) -> None:
+        ids = await self._seed(repo)
+
+        # 属于 tag 的规则 id 在 actor 上下文中是 missing, 不能跨分类删除
+        deleted, missing = await repo.batch_delete_facet_rules(
+            FacetKind.ACTOR, [ids["RuleBatchA"], ids["RuleBatchTag"], 9997, ids["RuleBatchA"]]
+        )
+        assert (deleted, missing) == (1, 2)
+
+        remaining = [rule.source_name for rule in await repo.list_facet_rules(FacetKind.ACTOR)]
+        assert remaining == ["RuleBatchB"]
+        assert [rule.source_name for rule in await repo.list_facet_rules(FacetKind.TAG)] == ["RuleBatchTag"]
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_facet_batch_delete_at_id_limit(repo: Repository) -> None:
+    """1000 个 id 是端点公开上限, 也是 SQLite 绑定变量的临界值: 整批走完不能报 too many SQL variables."""
+    await repo.upsert_metadata(number="LIM-1", tags=[f"Limit{i}" for i in range(1000)])
+    existing = await repo.list_facets(FacetKind.TAG, limit=1000)
+    ids = [item.id for item in existing[0] if item.id is not None]
+    assert len(ids) == 1000
+
+    deleted, missing = await repo.batch_delete_facets(FacetKind.TAG, ids)
+    assert (deleted, missing) == (1000, 0)
+    assert (await repo.list_facets(FacetKind.TAG, limit=10))[0] == []
+
+    # 规则路径在同一上界下同样不越界: 全部不存在的 id 走空结果短路
+    absent = list(range(900_000, 900_000 + 1000))
+    assert await repo.batch_delete_facet_rules(FacetKind.TAG, absent) == (0, 1000)

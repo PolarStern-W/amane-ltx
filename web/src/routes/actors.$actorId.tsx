@@ -33,9 +33,9 @@ import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { type ReactNode, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
-  batchClearActorPersonMutation,
+  batchActorsMutation,
+  batchFacetsMutation,
   batchSubmitTasksMutation,
-  deleteFacetMutation,
   getActorOptions,
   getActorQueryKey,
   listActorsQueryKey,
@@ -52,6 +52,7 @@ import { ActorAvatarCropDialog } from "@/components/media/actor-avatar-crop-dial
 import { ActorEditDialog } from "@/components/media/actor-edit-dialog";
 import { ActorUserTags } from "@/components/media/actor-user-tags";
 import { ClearPersonNotice } from "@/components/media/clear-person-notice";
+import { FavoriteStarButton } from "@/components/media/favorite-star";
 import { FanartLightbox } from "@/components/media/fanart-lightbox";
 import { LockChip, LockToggle, type LockProps } from "@/components/media/field-lock";
 import { PosterGrid } from "@/components/media/poster-grid";
@@ -61,13 +62,16 @@ import { confirm } from "@/lib/confirm";
 import { metaSearchForFacet } from "@/lib/facets";
 import { ageFromBirthday } from "@/lib/format-birthday";
 import { BROWSE_GC_TIME, GRID_PREFETCH_MARGIN, nextOffsetPageParam } from "@/lib/infinite-list";
-import { DEFAULT_METADATA_SORT_PREFERENCE, METADATA_SORT_OPTIONS } from "@/lib/media/browse";
+import { DEFAULT_METADATA_SORT_PREFERENCE, sortOptionsWithoutSeeded } from "@/lib/media/browse";
 import { proxyImageUrl } from "@/lib/utils";
 import { ProxyImage } from "@/components/media/proxy-image";
 import { useUIStore } from "@/stores/ui";
 
 const CHUNK = 30;
 const AVATAR_WIDTH = 240;
+
+/** 出演作品的排序项: 排除需要种子的项, 该页不生成种子. */
+const ACTOR_WORKS_SORT_OPTIONS = sortOptionsWithoutSeeded();
 
 /** 无图占位高度: 主图排队占位与无照片占位共用. */
 const NO_PHOTO_HEIGHT = 320;
@@ -121,6 +125,12 @@ function ActorDetailPage() {
   const [cropOpen, setCropOpen] = useState(false);
   const actorWorksSort = useUIStore((state) => state.actorWorksSort);
   const setActorWorksSort = useUIStore((state) => state.setActorWorksSort);
+  // 该页只服务过滤后的排序项: 存储里残留的其它值 (例如早先选中过的随机) 回落默认, 不发注定失败的请求.
+  const worksSort = ACTOR_WORKS_SORT_OPTIONS.some(
+    (option) => option.value === actorWorksSort.sort_by,
+  )
+    ? actorWorksSort
+    : DEFAULT_METADATA_SORT_PREFERENCE;
 
   const { data: actor, isLoading: actorLoading } = useQuery({
     ...getActorOptions({ path: { actor_id: id } }),
@@ -132,8 +142,8 @@ function ActorDetailPage() {
       query: {
         limit: CHUNK,
         actor_id: [id],
-        sort_by: actorWorksSort.sort_by,
-        order: actorWorksSort.order,
+        sort_by: worksSort.sort_by,
+        order: worksSort.order,
       },
     }),
     enabled: validId,
@@ -195,10 +205,20 @@ function ActorDetailPage() {
       }),
   });
 
+  const favoriteMutation = useMutation({
+    ...batchActorsMutation(),
+    onSuccess: () => invalidate(),
+    onError: (err) =>
+      notifications.show({
+        message: extractErrorMessage(err, t("common:toast.operationFailed")),
+        color: "red",
+      }),
+  });
+
   const clearMutation = useMutation({
-    ...batchClearActorPersonMutation(),
+    ...batchActorsMutation(),
     onSuccess: (res) => {
-      if (res.cleared > 0) {
+      if ((res.cleared ?? 0) > 0) {
         notifications.show({ message: t("actors.clearPersonDone"), color: "blue" });
         invalidate();
         return;
@@ -213,8 +233,13 @@ function ActorDetailPage() {
   });
 
   const deleteMutation = useMutation({
-    ...deleteFacetMutation(),
-    onSuccess: () => {
+    ...batchFacetsMutation(),
+    onSuccess: (res) => {
+      // changed 为 0 说明演员已不在 (并发删除或陈旧页面), 此时留在原地报失败而不是「成功并跳走」.
+      if (res.changed === 0) {
+        notifications.show({ message: t("common:toast.operationFailed"), color: "red" });
+        return;
+      }
       notifications.show({ message: t("common:toast.facetDeleted"), color: "blue" });
       void navigate({ to: "/actors" });
     },
@@ -310,7 +335,7 @@ function ActorDetailPage() {
       confirmLabel: t("actors.clearPerson"),
     });
     if (!ok) return;
-    clearMutation.mutate({ body: { ids: [id] } });
+    clearMutation.mutate({ body: { ids: [id], action: "clear_person" } });
   }
 
   async function handleSetDisplay(alias: string) {
@@ -330,7 +355,7 @@ function ActorDetailPage() {
       confirmLabel: t("common:actions.delete"),
     });
     if (!ok) return;
-    deleteMutation.mutate({ path: { kind: "actor", facet_id: id } });
+    deleteMutation.mutate({ path: { kind: "actor" }, body: { facet_ids: [id], action: "delete" } });
   }
 
   const items = useMemo(() => data?.pages.flatMap((p) => p.items) ?? [], [data]);
@@ -380,6 +405,12 @@ function ActorDetailPage() {
           onClear={() => void handleClear()}
           onDelete={() => void handleDelete()}
           onSetDisplay={(alias) => void handleSetDisplay(alias)}
+          favoritePending={favoriteMutation.isPending}
+          onToggleFavorite={() =>
+            favoriteMutation.mutate({
+              body: { ids: [id], action: actor.is_favorite ? "unfavorite" : "favorite" },
+            })
+          }
         />
       ) : null}
 
@@ -390,12 +421,12 @@ function ActorDetailPage() {
           style={{ flex: "1 1 12rem" }}
         />
         <SortMenu
-          options={METADATA_SORT_OPTIONS.map((option) => ({
+          options={ACTOR_WORKS_SORT_OPTIONS.map((option) => ({
             value: option.value,
             label: t(option.labelKey),
           }))}
-          sortBy={actorWorksSort.sort_by}
-          order={actorWorksSort.order}
+          sortBy={worksSort.sort_by}
+          order={worksSort.order}
           defaultSortBy={DEFAULT_METADATA_SORT_PREFERENCE.sort_by}
           defaultOrder={DEFAULT_METADATA_SORT_PREFERENCE.order}
           onChange={(sortBy, order) => setActorWorksSort({ sort_by: sortBy, order })}
@@ -459,10 +490,14 @@ function ActorHero({
   onClear,
   onDelete,
   onSetDisplay,
+  onToggleFavorite,
+  favoritePending,
 }: {
   actor: ActorResponse;
   scrapePending: boolean;
   clearPending: boolean;
+  onToggleFavorite: () => void;
+  favoritePending: boolean;
   lockProps: (field: ActorField) => LockProps<ActorField>;
   lockedFields: ReadonlySet<ActorField>;
   allLocked: boolean;
@@ -583,7 +618,15 @@ function ActorHero({
       {/* basis 不能为 0: 换行按 flex-basis 判定, 取 0 时信息列永不换行, 窄屏只会被压成几十像素宽. */}
       <Stack gap="sm" style={{ flex: "1 1 20rem", minWidth: 0 }}>
         <Group gap="sm" align="center">
-          <Title order={2}>{actor.name}</Title>
+          <Group gap="xs" align="center" wrap="nowrap">
+            <Title order={2}>{actor.name}</Title>
+            <FavoriteStarButton
+              isFavorite={actor.is_favorite}
+              loading={favoritePending}
+              iconSize={20}
+              onToggle={onToggleFavorite}
+            />
+          </Group>
           <Badge size="lg" variant="light">
             {t("browse.count", { count: actor.count })}
           </Badge>

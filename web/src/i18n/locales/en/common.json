@@ -6,6 +6,7 @@
     "add": "Add",
     "remove": "Remove",
     "edit": "Edit",
+    "copyConfig": "Copy configuration",
     "reset": "Reset",
     "discard": "Discard",
     "retry": "Retry",
@@ -26,6 +27,7 @@
     "moveUp": "Move up",
     "moveDown": "Move down"
   },
+  "copyName": "{{name}} (copy)",
   "status": {
     "loading": "Loading...",
     "error": "Failed to load",
@@ -133,7 +135,8 @@
     "userTagBatchUpdated_other": "User tags updated on {{count}} titles",
     "userTagDetached": "User tag removed",
     "userTagDeleted": "User tag deleted",
-    "facetDeleted": "Facet deleted and dropped",
+    "facetDeleted": "Category deleted",
+    "facetDeletedDropped": "Category deleted and dropped",
     "facetRuleDeleted": "Rule removed",
     "commentCreated": "Comment posted",
     "commentUpdated": "Comment saved",

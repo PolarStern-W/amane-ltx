@@ -10,11 +10,12 @@ from pydantic import ValidationError
 
 from amane.aggregate import AggregatedMetadata
 from amane.config import HotSettings, ScrapingConfig
-from amane.crawlers.models import MediaMetadata
+from amane.crawlers.models import FetchOptions, MediaMetadata, SearchQuery
 from amane.db.models import MediaFileStatus, Task, TaskStatus, TaskType
 from amane.enums import MetadataField, SiteName
 from amane.handlers import CacheKind, RefreshHandler, RefreshPayload, ScanMode, ScrapeHandler, ScrapePayload
 from amane.library import CleanupInventory, InventorySource, InventoryStore, LibraryFileKind, LibraryHit, scan_inventory
+from amane.net.errors import FailureKind, RequestError, RequestFailure
 from amane.observability import Recorder
 from amane.parsing import ContentType
 from amane.plugins.models import SourceDescriptor
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from amane.db.repository import Repository
+    from amane.media import ResourceStore
 
 # --- 辅助类 ---
 
@@ -970,6 +972,50 @@ class TestRefreshHandler:
         assert await repo.get_media_file_by_path(str(tmp_path / "note.nfo")) is None
 
     @pytest.mark.asyncio(loop_scope="function")
+    @pytest.mark.parametrize("recursive", [True, False], ids=["recursive", "nonrecursive"])
+    async def test_add_and_remove_limits_deletions_to_scan_scope(
+        self, repo: Repository, tmp_path: Path, recursive: bool
+    ) -> None:
+        scope = tmp_path / "selected"
+        nested = scope / "nested"
+        sibling = tmp_path / "selected-other"
+        nested.mkdir(parents=True)
+        sibling.mkdir()
+        kept = scope / "MIDV-101.mp4"
+        missing = scope / "MIDV-102.mp4"
+        deep = nested / "MIDV-103.mp4"
+        outside = sibling / "MIDV-104.mp4"
+        kept.touch()
+        outside.touch()
+        library = await repo.create_library(name="t", path=str(tmp_path))
+        assert library.id is not None
+        metadata = await repo.upsert_metadata("MIDV-104")
+        assert metadata.id is not None
+        for path in (kept, missing, deep):
+            await repo.create_media_file(library.id, path=str(path))
+        await repo.create_media_file(
+            library.id, path=str(outside), status=MediaFileStatus.SCRAPED, metadata_id=metadata.id
+        )
+
+        result = await RefreshHandler(repo).handle(
+            RefreshPayload(
+                library_id=library.id,
+                path=str(scope),
+                recursive=recursive,
+                scan={ScanMode.add, ScanMode.remove},
+                scrape=set(),
+            )
+        )
+
+        assert result.success and result.result is not None
+        assert result.result.removed == (2 if recursive else 1)
+        assert await repo.get_media_file_by_path(str(kept)) is not None
+        assert await repo.get_media_file_by_path(str(missing)) is None
+        assert (await repo.get_media_file_by_path(str(deep)) is None) == recursive
+        retained = await repo.get_media_file_by_path(str(outside))
+        assert retained is not None and retained.metadata_id == metadata.id
+
+    @pytest.mark.asyncio(loop_scope="function")
     async def test_remove_only_checks_db_paths(self, repo: Repository, tmp_path):
         """仅 remove 不对整树 glob, 对库内路径 exists: 磁盘上没有的记录删掉, 还在的保留."""
         lib = await repo.create_library(name="t", path=str(tmp_path))
@@ -1138,3 +1184,98 @@ class TestRefreshHandler:
         assert result.result.scrape == n
         scrapes = [f for f in (result.followups or []) if f.task_type == TaskType.SCRAPE]
         assert len(scrapes) == n
+
+
+class _StillsCrawler:
+    """按站点给出固定剧照; ``error`` 非空时该站以该失败上报."""
+
+    def __init__(self, extrafanart: list[str], error: RequestError | None = None) -> None:
+        self._extrafanart = extrafanart
+        self._error = error
+
+    async def fetch(self, query: SearchQuery, options: FetchOptions | None = None) -> MediaMetadata | None:
+        if self._error is not None:
+            raise self._error
+        return MediaMetadata(number=query.number, title="t", extrafanart=self._extrafanart)
+
+
+def _stills(site: str) -> list[str]:
+    return [f"https://{site}.example/still.jpg"]
+
+
+def _blocked(site: str) -> RequestError:
+    failure = RequestFailure(kind=FailureKind.HTTP_STATUS, status=403, message="HTTP 403")
+    return RequestError(f"https://{site}.example", failure)
+
+
+def _stills_handler(
+    site_order: list[SiteName], crawlers: dict[str, _StillsCrawler], *, repo: Repository, resource_store: ResourceStore
+) -> ScrapeHandler:
+    config = _config_with(
+        {ContentType.CENSORED: [SiteName.DMM, SiteName.OFFICIAL, SiteName.JAVDB, SiteName.JAVBUS]},
+        {MetadataField.EXTRAFANART: site_order},
+    )
+    return ScrapeHandler(
+        repo=repo, factory=RecordingFactory(crawlers), resource_store=resource_store, pipeline_config=config
+    )
+
+
+class TestStillsPriorityOnRescrape:
+    """改了剧照字段优先级后重新刮削即按新顺序重算, 与是否命中站点快照、是否另有站失败无关."""
+
+    @pytest.mark.asyncio(loop_scope="function")
+    @pytest.mark.parametrize(
+        ("use_cache", "failing"),
+        [
+            (None, None),
+            (None, SiteName.DMM),
+            (set(), None),
+            (set(), SiteName.DMM),
+            ({CacheKind.trans}, SiteName.DMM),
+        ],
+        ids=[
+            "cached_no_failure",
+            "cached_dmm_blocked",
+            "forced_no_failure",
+            "forced_dmm_blocked",
+            "trans_only_cache_dmm_blocked",
+        ],
+    )
+    async def test_first_still_follows_current_priority(
+        self, repo: Repository, resource_store, use_cache: set[CacheKind] | None, failing: SiteName | None
+    ):
+        crawlers = {"dmm": _StillsCrawler(_stills("dmm")), "official": _StillsCrawler(_stills("official"))}
+        await _stills_handler([SiteName.DMM], crawlers, repo=repo, resource_store=resource_store).handle(
+            ScrapePayload(number="IPZZ-003", content_type=ContentType.CENSORED)
+        )
+
+        entry = await repo.get_metadata_by_number("IPZZ-003")
+        assert entry is not None
+        assert entry.extrafanart == _stills("dmm")
+
+        if failing is not None:
+            crawlers[str(failing)] = _StillsCrawler([], _blocked(str(failing)))
+        payload = ScrapePayload(number="IPZZ-003", content_type=ContentType.CENSORED)
+        if use_cache is not None:
+            payload.use_cache = use_cache
+        await _stills_handler([SiteName.OFFICIAL], crawlers, repo=repo, resource_store=resource_store).handle(payload)
+
+        reloaded = await repo.get_metadata_by_number("IPZZ-003")
+        assert reloaded is not None
+        assert reloaded.extrafanart == _stills("official")
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_priority_without_new_data_keeps_previous_site(self, repo: Repository, resource_store):
+        """新首站在本次刮削没有剧照时不能凭空清空: 聚合只收有值的站点, 旧站排到次位."""
+        crawlers = {"dmm": _StillsCrawler(_stills("dmm")), "official": _StillsCrawler([])}
+        await _stills_handler([SiteName.DMM], crawlers, repo=repo, resource_store=resource_store).handle(
+            ScrapePayload(number="IPZZ-003", content_type=ContentType.CENSORED)
+        )
+        await _stills_handler([SiteName.OFFICIAL], crawlers, repo=repo, resource_store=resource_store).handle(
+            ScrapePayload(number="IPZZ-003", content_type=ContentType.CENSORED)
+        )
+
+        reloaded = await repo.get_metadata_by_number("IPZZ-003")
+        assert reloaded is not None
+        assert list(reloaded.extrafanart_urls) == ["dmm"]
+        assert reloaded.extrafanart == _stills("dmm")

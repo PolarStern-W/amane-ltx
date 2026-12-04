@@ -12,7 +12,11 @@
     "sr": "Super Resolution",
     "llm": "LLM Translation",
     "watermark": "Watermark",
-    "semantic": "Semantic Search"
+    "semantic": "Semantic Search",
+    "feature_tags": "Feature tags"
+  },
+  "sections": {
+    "feature_tags": "Some features (such as favoriting movies and actors) are built on user tags; pick the tag they use here. Renaming only affects future marks — the existing tag and already marked entries stay unchanged"
   },
   "config": {
     "loadError": "Failed to load configuration"
@@ -806,6 +810,14 @@
         "label": "Max requests per second",
         "description": "See the provider's docs; too high may trigger rate limiting"
       },
+      "retry_initial_s": {
+        "label": "Retry backoff start (s)",
+        "description": "First wait before resending a failed request; doubles each time up to the cap"
+      },
+      "retry_max_s": {
+        "label": "Retry backoff cap (s)",
+        "description": "Upper bound of a single wait; retries themselves are unlimited until the run is stopped"
+      },
       "sql_timeout_ms": {
         "label": "Query timeout (ms)",
         "description": "Default timeout for queries that run without approval; queries that exceed it need user approval"
@@ -945,6 +957,12 @@
       "auto_maintain": {
         "label": "Auto-maintain",
         "description": "Recompute an entry's vectors as soon as its images change; keeps the model resident"
+      }
+    },
+    "feature_tags": {
+      "favorite": {
+        "label": "Favorite tag",
+        "description": "User tag used to mark favorited titles and actors"
       }
     }
   }

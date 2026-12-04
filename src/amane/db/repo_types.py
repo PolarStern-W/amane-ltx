@@ -1,9 +1,10 @@
+import hashlib
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypedDict
 
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
-from sqlalchemy import UnaryExpression, asc, desc, exists, func, or_
+from sqlalchemy import UnaryExpression, asc, desc, exists, func, literal, or_
 from sqlalchemy.sql.elements import ColumnElement
 from sqlmodel import col, select
 from sqlmodel.sql.expression import SelectOfScalar
@@ -88,15 +89,61 @@ def _metadata_score_expr() -> ColumnElement[Any]:
     return select(scores.c.value).correlate(Metadata).limit(1).scalar_subquery()
 
 
-def _metadata_primary_order(sort_by: MetadataSortField, order: SortOrder) -> ColumnElement[Any]:
-    """FILE_COUNT 与 SCORE 无对应列, 改用计算表达式."""
+def _metadata_primary_order(
+    sort_by: MetadataSortField,
+    order: SortOrder,
+    *,
+    random_seed: int | None = None,
+) -> ColumnElement[Any]:
+    """FILE_COUNT 与 SCORE 无对应列, 改用计算表达式; RANDOM 的键由种子决定, 与升降序无关."""
     if sort_by is MetadataSortField.FILE_COUNT:
         expr: ColumnElement[Any] = _metadata_file_count_expr()
     elif sort_by is MetadataSortField.SCORE:
         expr = _metadata_score_expr()
+    elif sort_by is MetadataSortField.RANDOM:
+        if random_seed is None:
+            raise ValueError("random 排序缺少种子")
+        return _metadata_random_order(random_seed)
     else:
         return _order_clause(_METADATA_SORT_COLUMNS[sort_by], order)
     return asc(expr) if order == SortOrder.ASC else desc(expr)
+
+
+_RANDOM_KEY_SPACE = 1000003
+"""排序键的周期. 平方让像只有约一半, 条目数超过 (周期 + 1) / 2 时开始碰撞, 碰撞的条目按 id 次序相邻."""
+
+_RANDOM_MIX = 0x9E3779B1
+"""乘法散列常数 2^32/φ, 用于把 id 铺开到键空间."""
+
+
+def _random_seed_fraction(seed: int) -> float:
+    """把种子映射成 (0, 1) 的小数.
+
+    用摘要而非 random.Random: 整数播种不在 Python 的稳定性承诺内, 版本升级后一旦改变,
+    同一地址的种子会给出不同顺序, 翻页稳定随之失效.
+    """
+    digest = hashlib.blake2b(seed.to_bytes(4, "big"), digest_size=8).digest()
+    return int.from_bytes(digest, "big") / 2**64
+
+
+def _metadata_random_order(seed: int) -> ColumnElement[Any]:
+    """按种子给每条固定一个伪随机键: 同一地址翻页稳定, 换种子即换顺序.
+
+    键取 f(id) 与种子小数之积的小数部分. f 先把 id 压进固定键空间再散列, 键的精度不随 id
+    增长, 片库变大不会让排序退化.
+
+    键是周期函数, 条目数超过 _RANDOM_KEY_SPACE 后开始碰撞; 这是置换而非均匀抽样,
+    需要无偏抽样的场景不能依赖它. 同键的行由调用方追加的 id 次序兜底.
+
+    键没有索引, 每次都要算出全表再排序, offset 越大跳过越多, 深页因此明显变慢,
+    见 docs/dev/api.md.
+    """
+    spread = (col(Metadata.id).op("%")(literal(_RANDOM_KEY_SPACE)) * literal(_RANDOM_MIX)).op("%")(
+        literal(_RANDOM_KEY_SPACE)
+    )
+    key = (spread * spread).op("%")(literal(_RANDOM_KEY_SPACE))
+    scaled = key * literal(_random_seed_fraction(seed))
+    return asc(scaled - func.floor(scaled))
 
 
 def _metadata_has_files_clause(*, has_files: bool) -> ColumnElement[bool]:
@@ -171,6 +218,13 @@ class FacetItem(BaseModel):
     is_favorite: bool = False
 
 
+class MetadataMatchGroup(StrEnum):
+    ACTOR = "actor"
+    DIRECTOR = "director"
+    TAG = "tag"
+    USER_TAG = "user_tag"
+
+
 class ActorBrowseItem(BaseModel):
     """列表行不含简介/别名/源字典; 那些字段仅详情填充."""
 
@@ -218,7 +272,8 @@ class ActorBrowseParams(BaseModel):
     cup_max: str | None = Field(default=None, description="罩杯上界")
     birthplace: str | None = Field(default=None, description="出生地包含匹配")
     ids: list[int] | None = Field(default=None, description="限制为这些演员主键")
-    user_tag_ids: list[int] | None = Field(default=None, description="按用户标签筛选; 多值为 AND")
+    user_tag_ids: list[int] | None = Field(default=None, description="按用户标签筛选")
+    user_tag_match: Literal["all", "any"] = Field(default="all", description="用户标签组内匹配方式")
     saved_query_id: int | None = Field(
         default=None, description="Saved query preset id; AND with other filters via SQL subquery"
     )
@@ -309,6 +364,7 @@ class MediaFileUpdates(TypedDict, total=False):
     codec: str | None
     status: MediaFileStatus
     metadata_id: int | None
+    definition: str | None
     has_external_subtitle: bool
 
 
@@ -420,6 +476,9 @@ class WriteMode(StrEnum):
 
 
 type UserTagLinkAction = Literal["attach", "detach"]
+
+type UserTagScope = Literal["metadata", "actor"]
+"""用户标签挂载的对象种类: 影片与演员两张同形关联表."""
 
 
 class UserTagLinkResult(NamedTuple):

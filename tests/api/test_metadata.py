@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 from PIL import Image
 
-from amane.db.models import MediaFileStatus, Metadata, TaskType
+from amane.db.models import FacetKind, MediaFileStatus, Metadata, TaskType
 from amane.enums import ActorGender
 
 if TYPE_CHECKING:
@@ -26,21 +26,47 @@ async def _seed_library(repo: Repository) -> None:
 
 
 _FILTER_LIMIT_CASES = [
-    ({"actor_id": list(range(101))}, 422, "actor_id"),
+    ({"actor_id": list(range(101)), "match_any": "actor"}, 422, "actor_id"),
     ({"actor_id": list(range(100)), "tag_id": list(range(100)), "director_id": [1]}, 422, "合计"),
-    ({"actor_id": list(range(100))}, 200, None),
+    ({"actor_id": [*range(100), 1], "match_any": "actor"}, 200, None),
 ]
 
 
 class TestMetadataHttp:
     @pytest.mark.asyncio(loop_scope="function")
-    async def test_list_filter_id_limits(self, client: AsyncClient):
-        """每组 ≤100、八组合计 ≤200; 超限 422 并指出是哪一项."""
+    async def test_list_filter_query(self, client: AsyncClient, repo: Repository) -> None:
         for params, status, detail_part in _FILTER_LIMIT_CASES:
             response = await client.get("metadata", params=params)
             assert response.status_code == status, (params, response.json())
             if detail_part is not None:
                 assert detail_part in response.json()["detail"]
+
+        invalid = await client.get("metadata", params={"match_any": ["actor", "studio"]})
+        assert invalid.status_code == 422
+        error = invalid.json()["detail"][0]
+        assert error["loc"] == ["query", "match_any", 1]
+        assert error["input"] == "studio"
+
+        await repo.upsert_metadata(number="MATCH-001", actors=["Alice"], tags=["t1"])
+        await repo.upsert_metadata(number="MATCH-002", actors=["Bob"], tags=["t2"])
+        actors, _ = await repo.list_facets(FacetKind.ACTOR)
+        tags, _ = await repo.list_facets(FacetKind.TAG)
+        page = await client.get(
+            "metadata",
+            params={
+                "actor_id": [actor.id for actor in actors],
+                "tag_id": [tag.id for tag in tags],
+                "match_any": ["actor", "tag", "actor"],
+                "sort_by": "number",
+                "order": "asc",
+                "offset": 1,
+                "limit": 1,
+            },
+        )
+        assert page.status_code == 200
+        body = page.json()
+        assert body["total"] == 2
+        assert [item["number"] for item in body["items"]] == ["MATCH-002"]
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_list_item_omits_raw_and_field_sources(self, client: AsyncClient, repo: Repository):
@@ -187,6 +213,56 @@ class TestMetadataHttp:
         assert listed.status_code == 200
         assert [i["score"] for i in listed.json()["items"]] == [1.0]
         assert (await client.get("metadata?sort_by=bogus")).status_code == 422
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_list_random_sort_stable_per_seed(self, client: AsyncClient, repo: Repository):
+        """随机排序按种子固定顺序: 同种子分页可拼接, 换种子换顺序, 缺种子 422."""
+        for index in range(1, 25):
+            await repo.upsert_metadata(number=f"RND-{index:03d}")
+
+        full = await client.get("metadata?sort_by=random&seed=123&limit=24")
+        assert full.status_code == 200
+        order = [item["number"] for item in full.json()["items"]]
+        assert len(order) == 24
+        assert order != sorted(order)
+
+        again = await client.get("metadata?sort_by=random&seed=123&limit=24")
+        assert [item["number"] for item in again.json()["items"]] == order
+
+        page1 = await client.get("metadata?sort_by=random&seed=123&limit=10")
+        page2 = await client.get("metadata?sort_by=random&seed=123&limit=10&offset=10")
+        assert [i["number"] for i in page1.json()["items"]] + [i["number"] for i in page2.json()["items"]] == order[:20]
+
+        other = await client.get("metadata?sort_by=random&seed=124&limit=24")
+        assert [item["number"] for item in other.json()["items"]] != order
+        assert (await client.get("metadata?sort_by=random")).status_code == 422
+        assert full.json()["total"] == 24
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_list_random_sort_contract(self, client: AsyncClient, repo: Repository):
+        """随机排序的契约: 忽略升降序, 种子是 32 位无符号, 语义检索接管时不要求种子."""
+        await repo.upsert_metadata(number="RND-C-001")
+        await repo.upsert_metadata(number="RND-C-002")
+
+        ascending = await client.get("metadata?sort_by=random&seed=123&order=asc")
+        descending = await client.get("metadata?sort_by=random&seed=123&order=desc")
+        assert [i["number"] for i in ascending.json()["items"]] == [i["number"] for i in descending.json()["items"]]
+
+        assert (await client.get("metadata?sort_by=random&seed=-1")).status_code == 422
+        assert (await client.get("metadata?sort_by=random&seed=4294967296")).status_code == 422
+        for boundary in (0, 4294967295):
+            assert (await client.get(f"metadata?sort_by=random&seed={boundary}")).status_code == 200
+
+        # 语义参数出现时排序被接管, 种子即使缺失也不构成错误.
+        assert (await client.get("metadata?sort_by=random&semantic_query=test")).status_code != 422
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_list_random_sort_empty_library(self, client: AsyncClient):
+        """空库随机排序返回空集而不是错误."""
+        empty = await client.get("metadata?sort_by=random&seed=7")
+        assert empty.status_code == 200
+        assert empty.json()["items"] == []
+        assert empty.json()["total"] == 0
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_list_vr_filter_and_field(self, client: AsyncClient, repo: Repository):

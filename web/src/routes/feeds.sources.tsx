@@ -115,6 +115,14 @@ function FeedSourcesPage() {
   const total = filtered.length;
   const offset = (search.page - 1) * limit;
   const pageItems = filtered.slice(offset, offset + limit);
+  // 可见集合的标识: 由筛选与排序派生, 变化时清空多选.
+  const selectionScope = JSON.stringify({
+    q: search.q ?? "",
+    enabled: search.enabled ?? "",
+    auto_enqueue: search.auto_enqueue ?? "",
+    sort_by: search.sort_by,
+    order: search.order,
+  });
   const locateKey =
     search.feed == null
       ? ""
@@ -148,6 +156,18 @@ function FeedSourcesPage() {
       void navigate({ search: (prev) => ({ ...prev, page: targetPage }) });
     }
   }, [filtered, isLoading, limit, locateKey, navigate, search.feed, search.page]);
+
+  function openCreate(source?: FeedResponse) {
+    setCreateForm(
+      source == null
+        ? emptyFeedForm()
+        : {
+            ...feedFormFromResponse(source),
+            name: source.name ? t("common:copyName", { name: source.name }) : "",
+          },
+    );
+    setCreateOpen(true);
+  }
 
   function invalidate() {
     void queryClient.invalidateQueries({ queryKey: listFeedsQueryKey() });
@@ -222,13 +242,7 @@ function FeedSourcesPage() {
               groupOptions={groupOptions}
               onImported={invalidate}
             />
-            <Button
-              leftSection={<IconPlus size={16} />}
-              onClick={() => {
-                setCreateForm(emptyFeedForm());
-                setCreateOpen(true);
-              }}
-            >
+            <Button leftSection={<IconPlus size={16} />} onClick={() => openCreate()}>
               {t("newFeed")}
             </Button>
           </Group>
@@ -296,6 +310,7 @@ function FeedSourcesPage() {
           </Text>
         ) : (
           <FeedSourcesTable
+            selectionScope={selectionScope}
             items={pageItems}
             isLoading={isLoading}
             total={total}
@@ -319,6 +334,7 @@ function FeedSourcesPage() {
               setEditing(feed);
               setEditForm(feedFormFromResponse(feed));
             }}
+            onCopyConfig={openCreate}
           />
         )}
       </BrowsePageShell>

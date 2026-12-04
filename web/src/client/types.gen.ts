@@ -5,35 +5,59 @@ export type ClientOptions = {
 };
 
 /**
- * ActorClearPersonBatchRequest
+ * ActorBatchAction
  *
- * 批量清空人物档案并解除全部锁 (保留 ``name`` / ``gender``).
+ * 演员批量动作; 全部幂等. 新增动作时 ``ActorBatchResponse`` 的字段按动作解释.
  */
-export type ActorClearPersonBatchRequest = {
+export type ActorBatchAction = 'favorite' | 'unfavorite' | 'clear_person';
+
+/**
+ * ActorBatchRequest
+ *
+ * 对一批演员执行同一动作; 重复 id 去重, 计数以去重后的条目数为准.
+ *
+ * 动作信封只有一个 ``ids``: 需要额外参数的动作 (性别的目标值、用户标签的标签 id) 不走这里,
+ * 仍留在各自的端点上.
+ */
+export type ActorBatchRequest = {
     /**
      * Ids
      *
      * 演员 ID 列表; 上限防 SQLite 绑定变量超限
      */
     ids: Array<number>;
+    /**
+     * favorite 置为已收藏, unfavorite 置为未收藏, clear_person 清空人物档案; 三者均幂等
+     */
+    action: ActorBatchAction;
 };
 
 /**
- * ActorClearPersonBatchResponse
+ * ActorBatchResponse
+ *
+ * 批量动作的结果计数, 字段按 action 解释; 未定义的结果恒为空.
  */
-export type ActorClearPersonBatchResponse = {
+export type ActorBatchResponse = {
+    /**
+     * Changed
+     */
+    changed?: number;
+    /**
+     * Unchanged
+     */
+    unchanged?: number;
     /**
      * Cleared
-     *
-     * 清空的演员数
      */
-    cleared: number;
+    cleared?: number;
     /**
      * Missing
-     *
-     * 不存在的演员 id 数
      */
-    missing: number;
+    missing?: number;
+    /**
+     * Skipped
+     */
+    skipped?: number;
 };
 
 /**
@@ -288,6 +312,10 @@ export type ActorResponse = {
      */
     locked_fields?: Array<ActorField>;
     /**
+     * Is Favorite
+     */
+    is_favorite?: boolean | null;
+    /**
      * Updated At
      */
     updated_at?: string | null;
@@ -532,6 +560,14 @@ export type AgentConfig = {
      */
     rate_limit?: number;
     /**
+     * Retry Initial S
+     */
+    retry_initial_s?: number;
+    /**
+     * Retry Max S
+     */
+    retry_max_s?: number;
+    /**
      * Sql Timeout Ms
      */
     sql_timeout_ms?: number;
@@ -657,7 +693,7 @@ export type AgentTraceResponse = {
     /**
      * Events
      */
-    events: Array<UserMessageRow | ReasoningDeltaRow | TextDeltaRow | ToolCallRow | ToolResultRow | RequestUsageRow | TurnUsageRow | ApprovalsRow | ErrorRow | CancelledRow>;
+    events: Array<UserMessageRow | ReasoningDeltaRow | TextDeltaRow | ToolCallRow | ToolResultRow | RequestUsageRow | TurnUsageRow | ApprovalsRow | RetriedRow | ErrorRow | CancelledRow>;
     /**
      * Turn Running
      */
@@ -1250,12 +1286,12 @@ export type ErrorRow = {
 /**
  * FacetBatchAction
  *
- * 分类批量动作; 两个动作都是整体赋值且幂等.
+ * 分类批量动作; 三个动作都是整体赋值且幂等.
  *
  * 不设逐项取反 (toggle): 多选混合态下点「收藏」必须保持收藏, 取反会取消已收藏的条目. 枚举是
- * 动作信封的扩展位, 新增动作 (如批量删除) 时 ``FacetBatchResponse`` 的字段按动作解释.
+ * 动作信封的扩展位, 新增动作时 ``FacetBatchResponse`` 的字段按动作解释.
  */
-export type FacetBatchAction = 'favorite' | 'unfavorite';
+export type FacetBatchAction = 'favorite' | 'unfavorite' | 'delete';
 
 /**
  * FacetBatchRequest
@@ -1270,27 +1306,35 @@ export type FacetBatchRequest = {
      */
     facet_ids: Array<number>;
     /**
-     * favorite 置为已收藏, unfavorite 置为未收藏; 两者均幂等
+     * favorite 置为已收藏, unfavorite 置为未收藏, delete 删除; 三者均幂等
      */
     action: FacetBatchAction;
+    /**
+     * Add Rule
+     *
+     * 仅 delete 生效, 其余动作静默忽略: 整批统一写入剔除规则, 后续刮削不再复活这些名字
+     */
+    add_rule?: boolean;
 };
 
 /**
  * FacetBatchResponse
  *
- * 批量动作的结果计数, 字段按 action 解释; 两个已实现动作下三者之和等于去重后的条目数.
+ * 批量动作的结果计数, 字段按 action 解释; 三个已实现动作下三者之和等于去重后的条目数.
+ *
+ * `delete` 下 `unchanged` 恒为 0: 删掉的实体不存在「已处于目标态」.
  */
 export type FacetBatchResponse = {
     /**
      * Changed
      *
-     * 收藏位确实发生写入的分类数
+     * 收藏位或实体确实发生写入的分类数; delete 下为实际删除数
      */
     changed: number;
     /**
      * Unchanged
      *
-     * 已处于目标取值的分类数
+     * 已处于目标取值的分类数; delete 下恒为 0
      */
     unchanged: number;
     /**
@@ -1371,6 +1415,42 @@ export type FacetResponse = {
 };
 
 /**
+ * FacetRuleBatchRequest
+ *
+ * 批量删除规则; 重复 id 去重, 使结果计数以去重后的条目数为准.
+ *
+ * 动作不进 body: 规则只有删除一种批量动作, 动作因此写在路径上.
+ */
+export type FacetRuleBatchRequest = {
+    /**
+     * Rule Ids
+     *
+     * 规则 ID 列表
+     */
+    rule_ids: Array<number>;
+};
+
+/**
+ * FacetRuleBatchResponse
+ *
+ * 规则批量删除的结果计数; ``deleted`` 与 ``missing`` 之和等于去重后的规则 id 数.
+ */
+export type FacetRuleBatchResponse = {
+    /**
+     * Deleted
+     *
+     * 实际删除的规则数
+     */
+    deleted: number;
+    /**
+     * Missing
+     *
+     * 不存在或不属于该分类的规则 id 数
+     */
+    missing: number;
+};
+
+/**
  * FacetRuleListResponse
  */
 export type FacetRuleListResponse = {
@@ -1425,6 +1505,22 @@ export type FacetSortField = 'name' | 'count';
  * summary.json / task report 的 reason 字段.
  */
 export type FailureReason = 'http_error' | 'api_error' | 'not_found' | 'rate_limited' | 'server_error' | 'timeout' | 'network' | 'cloudflare_challenge' | 'cloudflare_blocked' | 'ip_banned' | 'geo_restricted' | 'age_verification' | 'login_required' | 'empty_response' | 'no_usable_metadata' | 'parse_error' | 'crawler_unavailable' | 'unexpected';
+
+/**
+ * FeatureTagsConfig
+ *
+ * 功能标签: 某项功能按名称占用的用户标签, 键是功能标识, 值是标签名.
+ *
+ * 名称只是锚点: 改名不重命名既有标签, 也不迁移已有标记, 之后的操作落在新名上.
+ */
+export type FeatureTagsConfig = {
+    /**
+     * Favorite
+     *
+     * 影片与演员收藏写入的用户标签名
+     */
+    favorite?: string;
+};
 
 /**
  * FeedCreateRequest
@@ -1845,6 +1941,7 @@ export type HotSettings = {
     network?: NetworkConfig;
     sr?: SrConfig;
     semantic?: SemanticConfig;
+    feature_tags?: FeatureTagsConfig;
     watermark?: WatermarkConfig;
     llm?: LlmConfig;
     r18?: R18Config;
@@ -2658,39 +2755,59 @@ export type MergeRequest = {
 };
 
 /**
- * MetadataBatchDeleteResponse
+ * MetadataBatchAction
+ *
+ * 影片批量动作; 全部幂等. 新增动作时 ``MetadataBatchResponse`` 的字段按动作解释.
  */
-export type MetadataBatchDeleteResponse = {
-    /**
-     * Deleted
-     *
-     * 成功删除的数量
-     */
-    deleted: number;
-    /**
-     * Missing
-     *
-     * 不存在的 id 数量
-     */
-    missing: number;
-    /**
-     * Skipped
-     *
-     * 请求内重复的 id 数量; 已去重
-     */
-    skipped?: number;
-};
+export type MetadataBatchAction = 'favorite' | 'unfavorite' | 'delete';
 
 /**
- * MetadataBatchIdsRequest
+ * MetadataBatchRequest
+ *
+ * 对一批影片执行同一动作; 重复 id 去重, 计数以去重后的条目数为准.
+ *
+ * 动作信封只有一个 ``ids``: 需要额外参数的动作 (刮削的缓存开关、用户标签的标签 id) 不走这里,
+ * 仍留在各自的端点上.
  */
-export type MetadataBatchIdsRequest = {
+export type MetadataBatchRequest = {
     /**
      * Ids
      *
      * Metadata ID 列表
      */
     ids: Array<number>;
+    /**
+     * favorite 置为已收藏, unfavorite 置为未收藏, delete 删除条目; 三者均幂等
+     */
+    action: MetadataBatchAction;
+};
+
+/**
+ * MetadataBatchResponse
+ *
+ * 批量动作的结果计数, 字段按 action 解释; 未定义的结果恒为空.
+ */
+export type MetadataBatchResponse = {
+    /**
+     * Changed
+     */
+    changed?: number;
+    /**
+     * Unchanged
+     */
+    unchanged?: number;
+    /**
+     * Deleted
+     */
+    deleted?: number;
+    /**
+     * Missing
+     */
+    missing?: number;
+    /**
+     * Skipped
+     */
+    skipped?: number;
 };
 
 /**
@@ -2930,6 +3047,10 @@ export type MetadataListItem = {
     file_count?: number;
     file_phase?: FilePhaseSummary;
     /**
+     * Is Favorite
+     */
+    is_favorite?: boolean | null;
+    /**
      * Created At
      */
     created_at?: string | null;
@@ -2970,6 +3091,11 @@ export type MetadataLocksRequest = {
      */
     fields?: Array<MetadataField>;
 };
+
+/**
+ * MetadataMatchGroup
+ */
+export type MetadataMatchGroup = 'actor' | 'director' | 'tag' | 'user_tag';
 
 /**
  * MetadataMergeEntriesRequest
@@ -3202,6 +3328,10 @@ export type MetadataResponse = {
     file_count?: number;
     file_phase?: FilePhaseSummary;
     /**
+     * Is Favorite
+     */
+    is_favorite?: boolean | null;
+    /**
      * Created At
      */
     created_at?: string | null;
@@ -3226,10 +3356,12 @@ export type MetadataResponse = {
 /**
  * MetadataSortField
  */
-export type MetadataSortField = 'number' | 'title' | 'studio' | 'release' | 'created_at' | 'updated_at' | 'file_count' | 'score';
+export type MetadataSortField = 'number' | 'title' | 'studio' | 'release' | 'created_at' | 'updated_at' | 'file_count' | 'score' | 'random';
 
 /**
  * MetadataUserTagsRequest
+ *
+ * 用户标签挂载; 标签按 id 指定.
  */
 export type MetadataUserTagsRequest = {
     /**
@@ -4016,6 +4148,40 @@ export type RescrapeSubmission = {
  * 滚动补刮选取的实体种类. 每个已选项各自选取 limit 条.
  */
 export type RescrapeTarget = 'metadata' | 'actor';
+
+/**
+ * RetriedRow
+ *
+ * 一次失败请求的重试记录; 成功的那次不留行.
+ *
+ * 重试可能持续很久, 既不加行也不报错时页面只有转圈, 分不清是卡住还是在等.
+ */
+export type RetriedRow = {
+    /**
+     * Seq
+     */
+    seq?: number | null;
+    /**
+     * At
+     */
+    at?: string;
+    /**
+     * Type
+     */
+    type: 'retried';
+    /**
+     * Attempt
+     */
+    attempt: number;
+    /**
+     * Delay Ms
+     */
+    delay_ms: number;
+    /**
+     * Reason
+     */
+    reason: string;
+};
 
 /**
  * RoutineType
@@ -5770,6 +5936,10 @@ export type UserMessageRow = {
      * Text
      */
     text: string;
+    /**
+     * Message Id
+     */
+    message_id?: string | null;
 };
 
 /**
@@ -6505,21 +6675,27 @@ export type ListMetadataData = {
          */
         semantic_kind?: 'all' | 'cover' | 'still';
         /**
+         * Seed
+         *
+         * sort_by=random 时的随机种子, 32 位无符号; 该排序必须提供
+         */
+        seed?: number | null;
+        /**
          * Actor Id
          *
-         * Filter by actor facet id(s); AND
+         * Filter by actor facet id(s)
          */
         actor_id?: Array<number> | null;
         /**
          * Director Id
          *
-         * Filter by director facet id(s); AND
+         * Filter by director facet id(s)
          */
         director_id?: Array<number> | null;
         /**
          * Tag Id
          *
-         * Filter by scraped tag facet id(s); AND
+         * Filter by scraped tag facet id(s)
          */
         tag_id?: Array<number> | null;
         /**
@@ -6543,7 +6719,7 @@ export type ListMetadataData = {
         /**
          * User Tag Id
          *
-         * Filter by user tag id(s); AND
+         * Filter by user tag id(s)
          */
         user_tag_id?: Array<number> | null;
         /**
@@ -6552,6 +6728,12 @@ export type ListMetadataData = {
          * Filter by linked MediaFile library id(s); OR
          */
         library_id?: Array<number> | null;
+        /**
+         * Match Any
+         *
+         * Facet groups matching any selected ID; default is all IDs
+         */
+        match_any?: Array<MetadataMatchGroup> | null;
         /**
          * Has Files
          *
@@ -6622,30 +6804,30 @@ export type ListMetadataResponses = {
 
 export type ListMetadataResponse = ListMetadataResponses[keyof ListMetadataResponses];
 
-export type BatchDeleteMetadataData = {
-    body: MetadataBatchIdsRequest;
+export type BatchMetadataData = {
+    body: MetadataBatchRequest;
     path?: never;
     query?: never;
-    url: '/api/metadata/batch/delete';
+    url: '/api/metadata/batch';
 };
 
-export type BatchDeleteMetadataErrors = {
+export type BatchMetadataErrors = {
     /**
      * Validation Error
      */
     422: HttpValidationError;
 };
 
-export type BatchDeleteMetadataError = BatchDeleteMetadataErrors[keyof BatchDeleteMetadataErrors];
+export type BatchMetadataError = BatchMetadataErrors[keyof BatchMetadataErrors];
 
-export type BatchDeleteMetadataResponses = {
+export type BatchMetadataResponses = {
     /**
      * Successful Response
      */
-    200: MetadataBatchDeleteResponse;
+    200: MetadataBatchResponse;
 };
 
-export type BatchDeleteMetadataResponse = BatchDeleteMetadataResponses[keyof BatchDeleteMetadataResponses];
+export type BatchMetadataResponse = BatchMetadataResponses[keyof BatchMetadataResponses];
 
 export type BatchScrapeMetadataData = {
     body: MetadataBatchScrapeRequest;
@@ -7554,9 +7736,15 @@ export type ListActorsData = {
         /**
          * User Tag Ids
          *
-         * 按用户标签筛选; 多值为 AND
+         * 按用户标签筛选
          */
         user_tag_ids?: Array<number> | null;
+        /**
+         * User Tag Match
+         *
+         * 用户标签组内匹配方式
+         */
+        user_tag_match?: 'all' | 'any';
         /**
          * Saved Query Id
          *
@@ -7635,30 +7823,30 @@ export type BatchActorGenderResponses = {
 
 export type BatchActorGenderResponse = BatchActorGenderResponses[keyof BatchActorGenderResponses];
 
-export type BatchClearActorPersonData = {
-    body: ActorClearPersonBatchRequest;
+export type BatchActorsData = {
+    body: ActorBatchRequest;
     path?: never;
     query?: never;
-    url: '/api/actors/batch/clear-person';
+    url: '/api/actors/batch';
 };
 
-export type BatchClearActorPersonErrors = {
+export type BatchActorsErrors = {
     /**
      * Validation Error
      */
     422: HttpValidationError;
 };
 
-export type BatchClearActorPersonError = BatchClearActorPersonErrors[keyof BatchClearActorPersonErrors];
+export type BatchActorsError = BatchActorsErrors[keyof BatchActorsErrors];
 
-export type BatchClearActorPersonResponses = {
+export type BatchActorsResponses = {
     /**
      * Successful Response
      */
-    200: ActorClearPersonBatchResponse;
+    200: ActorBatchResponse;
 };
 
-export type BatchClearActorPersonResponse = BatchClearActorPersonResponses[keyof BatchClearActorPersonResponses];
+export type BatchActorsResponse = BatchActorsResponses[keyof BatchActorsResponses];
 
 export type GetActorData = {
     body?: never;
@@ -7949,36 +8137,32 @@ export type ListFacetRulesResponses = {
 
 export type ListFacetRulesResponse = ListFacetRulesResponses[keyof ListFacetRulesResponses];
 
-export type DeleteFacetRuleData = {
-    body?: never;
+export type BatchDeleteFacetRulesData = {
+    body: FacetRuleBatchRequest;
     path: {
         kind: FacetKind;
-        /**
-         * Rule Id
-         */
-        rule_id: number;
     };
     query?: never;
-    url: '/api/facets/{kind}/rules/{rule_id}';
+    url: '/api/facets/{kind}/rules/batch/delete';
 };
 
-export type DeleteFacetRuleErrors = {
+export type BatchDeleteFacetRulesErrors = {
     /**
      * Validation Error
      */
     422: HttpValidationError;
 };
 
-export type DeleteFacetRuleError = DeleteFacetRuleErrors[keyof DeleteFacetRuleErrors];
+export type BatchDeleteFacetRulesError = BatchDeleteFacetRulesErrors[keyof BatchDeleteFacetRulesErrors];
 
-export type DeleteFacetRuleResponses = {
+export type BatchDeleteFacetRulesResponses = {
     /**
      * Successful Response
      */
-    204: void;
+    200: FacetRuleBatchResponse;
 };
 
-export type DeleteFacetRuleResponse = DeleteFacetRuleResponses[keyof DeleteFacetRuleResponses];
+export type BatchDeleteFacetRulesResponse = BatchDeleteFacetRulesResponses[keyof BatchDeleteFacetRulesResponses];
 
 export type BatchFacetsData = {
     body: FacetBatchRequest;
@@ -8006,37 +8190,6 @@ export type BatchFacetsResponses = {
 };
 
 export type BatchFacetsResponse = BatchFacetsResponses[keyof BatchFacetsResponses];
-
-export type DeleteFacetData = {
-    body?: never;
-    path: {
-        kind: FacetKind;
-        /**
-         * Facet Id
-         */
-        facet_id: number;
-    };
-    query?: never;
-    url: '/api/facets/{kind}/{facet_id}';
-};
-
-export type DeleteFacetErrors = {
-    /**
-     * Validation Error
-     */
-    422: HttpValidationError;
-};
-
-export type DeleteFacetError = DeleteFacetErrors[keyof DeleteFacetErrors];
-
-export type DeleteFacetResponses = {
-    /**
-     * Successful Response
-     */
-    204: void;
-};
-
-export type DeleteFacetResponse = DeleteFacetResponses[keyof DeleteFacetResponses];
 
 export type GetFacetData = {
     body?: never;
